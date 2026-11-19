@@ -19,6 +19,8 @@ from access_control import (
 )
 from statement import Statement
 
+from .fake_scheduler import FakeScheduler
+
 # ruff: noqa: ANN201, ANN001
 
 
@@ -1143,6 +1145,9 @@ def test_make_and_excute_approve_request_decision(
         assert execute_decision(decision=decision, **execute_decision_info) is None
 
 
+GRANTED = SimpleNamespace(request_id="req-1", status="SUCCEEDED")
+
+
 def test_execute_decision_grants_against_verified_user_id_for_cli_requests_without_reresolving_email(execute_decision_info):
     """Regression test for the UserId-threading gap: a CLI request's
     identity is verified once, at submission time, against a specific
@@ -1173,10 +1178,9 @@ def test_execute_decision_grants_against_verified_user_id_for_cli_requests_witho
             ),
         ),
         patch.object(access_control.sso, "get_user_principal_id_by_email") as mock_resolve_by_email,
-        patch.object(
-            access_control.sso, "create_account_assignment_and_wait_for_result", return_value=SimpleNamespace(request_id="req-1")
-        ) as mock_create_assignment,
-        patch.object(access_control.schedule, "schedule_revoke_event") as mock_schedule,
+        patch.object(access_control.sso, "grant_account_assignment", return_value=GRANTED) as mock_create_assignment,
+        patch.object(access_control.schedule, "create_revoke_schedule") as mock_schedule,
+        patch.object(access_control.schedule, "replace_older_revokes", return_value=[]),
         patch.object(access_control.s3, "log_operation") as mock_log_operation,
     ):
         result = execute_decision(
@@ -1191,9 +1195,9 @@ def test_execute_decision_grants_against_verified_user_id_for_cli_requests_witho
 
     assert result is not None
     # The revoker's entry for the expiry records the source the schedule carries.
-    assert mock_schedule.call_args.kwargs["request_source"] == "cli"
+    assert mock_schedule.call_args.args[1].request_source == "cli"
     mock_resolve_by_email.assert_not_called()
-    account_assignment = mock_create_assignment.call_args.args[1]
+    account_assignment = mock_create_assignment.call_args.args[2]
     assert account_assignment.user_principal_id == verified_user_id
     audit_entry = mock_log_operation.call_args.kwargs["audit_entry"]
     assert audit_entry.sso_user_principal_id == verified_user_id
@@ -1226,17 +1230,16 @@ def test_execute_decision_still_resolves_by_email_for_slack_requests(execute_dec
             ),
         ),
         patch.object(access_control.sso, "get_user_principal_id_by_email", return_value=(resolved_user_id, False)) as mock_resolve_by_email,
-        patch.object(
-            access_control.sso, "create_account_assignment_and_wait_for_result", return_value=SimpleNamespace(request_id="req-1")
-        ) as mock_create_assignment,
-        patch.object(access_control.schedule, "schedule_revoke_event"),
+        patch.object(access_control.sso, "grant_account_assignment", return_value=GRANTED) as mock_create_assignment,
+        patch.object(access_control.schedule, "create_revoke_schedule"),
+        patch.object(access_control.schedule, "replace_older_revokes", return_value=[]),
         patch.object(access_control.s3, "log_operation"),
     ):
         result = execute_decision(decision=decision, **execute_decision_info)
 
     assert result is not None
     mock_resolve_by_email.assert_called_once()
-    account_assignment = mock_create_assignment.call_args.args[1]
+    account_assignment = mock_create_assignment.call_args.args[2]
     assert account_assignment.user_principal_id == resolved_user_id
 
 
@@ -1251,7 +1254,7 @@ def test_execute_decision_fails_closed_for_a_cli_request_missing_verified_user_i
     message explicitly labeled "Source: CLI" silently using it anyway would
     defeat the whole point. Verified by asserting the grant is refused
     (raises) before either get_user_principal_id_by_email or
-    create_account_assignment_and_wait_for_result is ever called -- nothing
+    grant_account_assignment is ever called -- nothing
     is granted through the weaker mechanism, not even accidentally."""
     decision = AccessRequestDecision(grant=True, reason=DecisionReason.SelfApproval, based_on_statements=frozenset())
 
@@ -1269,7 +1272,7 @@ def test_execute_decision_fails_closed_for_a_cli_request_missing_verified_user_i
             ),
         ),
         patch.object(access_control.sso, "get_user_principal_id_by_email") as mock_resolve_by_email,
-        patch.object(access_control.sso, "create_account_assignment_and_wait_for_result") as mock_create_assignment,
+        patch.object(access_control.sso, "grant_account_assignment") as mock_create_assignment,
         patch.object(access_control.s3, "log_operation") as mock_log_operation,
         pytest.raises(ValueError, match="no verified UserId"),
     ):
@@ -1293,66 +1296,6 @@ def test_execute_decision_fails_closed_for_a_cli_request_missing_verified_user_i
     assert audit_entry.request_id == "NA"
     assert audit_entry.sso_user_principal_id == "NA"
     assert "no verified UserId" in audit_entry.error_message
-
-
-def _grant_patches(schedule_side_effect):  # noqa: ANN001, ANN202
-    return (
-        patch.object(
-            access_control.sso,
-            "describe_sso_instance",
-            return_value=SimpleNamespace(arn="arn:aws:sso:::instance/ssoins-1", identity_store_id="d-1234"),
-        ),
-        patch.object(access_control.sso, "get_permission_set_by_name", return_value=SimpleNamespace(arn="ps-arn", name="ps")),
-        patch.object(access_control.sso, "get_user_principal_id_by_email", return_value=("u-1", False)),
-        patch.object(access_control.sso, "create_account_assignment_and_wait_for_result", return_value=SimpleNamespace(request_id="r")),
-        patch.object(access_control.s3, "log_operation"),
-        patch.object(access_control.schedule, "schedule_revoke_event", side_effect=schedule_side_effect),
-    )
-
-
-def test_execute_decision_schedules_the_revoke_against_the_request_message(execute_decision_info):
-    decision = AccessRequestDecision(grant=True, reason=DecisionReason.SelfApproval, based_on_statements=frozenset())
-    replaced = [object()]
-    patches = _grant_patches(lambda **_: replaced)
-    with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5] as mock_schedule:
-        assert execute_decision(decision=decision, **execute_decision_info) is replaced
-
-    assert mock_schedule.call_args.kwargs["channel_id"] == "C123"
-    assert mock_schedule.call_args.kwargs["message_ts"] == "123.456"
-
-
-def test_execute_decision_reports_a_failure_after_the_assignment_as_post_grant(execute_decision_info):
-    """The assignment exists, so the caller must not show this as a failed grant."""
-    decision = AccessRequestDecision(grant=True, reason=DecisionReason.SelfApproval, based_on_statements=frozenset())
-
-    def _throttled(**_kwargs):  # noqa: ANN202, ANN003
-        raise RuntimeError("ThrottlingException")
-
-    patches = _grant_patches(_throttled)
-    with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5], pytest.raises(access_control.PostGrantError):
-        execute_decision(decision=decision, **execute_decision_info)
-
-
-def test_execute_decision_carries_the_replaced_events_when_the_new_schedule_fails(execute_decision_info):
-    """The older schedules are deleted before the new one fails; the caller still needs them to mark those requests Extended."""
-    decision = AccessRequestDecision(grant=True, reason=DecisionReason.SelfApproval, based_on_statements=frozenset())
-    old_event = object()
-    patches = _grant_patches(None)
-    with (
-        patches[0],
-        patches[1],
-        patches[2],
-        patches[3],
-        patches[4],
-        patch.object(access_control.schedule, "get_and_delete_scheduled_revoke_event_if_already_exist", return_value=[old_event]),
-        patch.object(access_control, "schedule_client") as mock_schedule_client,
-        pytest.raises(access_control.PostGrantError) as raised,
-    ):
-        mock_schedule_client.create_schedule.side_effect = RuntimeError("ThrottlingException")
-        execute_decision(decision=decision, **execute_decision_info)
-
-    assert raised.value.replaced == [old_event]
-    assert str(raised.value) == "ThrottlingException"
 
 
 def test_get_requester_group_ids_uses_verified_user_id_directly_for_cli_requests():
@@ -1466,122 +1409,6 @@ def test_execute_decision_does_not_log_an_entry_for_requires_approval(execute_de
     mock_log_operation.assert_not_called()
 
 
-@pytest.fixture
-def account_grant_mocks():
-    """Mocks every AWS dependency of a successful account grant, keyed by function name."""
-    with ExitStack() as stack:
-        yield {
-            "describe_sso_instance": stack.enter_context(
-                patch.object(
-                    access_control.sso,
-                    "describe_sso_instance",
-                    return_value=SimpleNamespace(arn="arn:aws:sso:::instance/ssoins-1", identity_store_id="d-1234"),
-                )
-            ),
-            "get_permission_set_by_name": stack.enter_context(
-                patch.object(
-                    access_control.sso,
-                    "get_permission_set_by_name",
-                    return_value=SimpleNamespace(arn="arn:aws:sso:::permissionSet/ssoins-1/ps-1", name="ResolvedPermissionSet"),
-                )
-            ),
-            "get_user_principal_id_by_email": stack.enter_context(
-                patch.object(access_control.sso, "get_user_principal_id_by_email", return_value=("u-resolved", False))
-            ),
-            "create_account_assignment_and_wait_for_result": stack.enter_context(
-                patch.object(
-                    access_control.sso,
-                    "create_account_assignment_and_wait_for_result",
-                    return_value=SimpleNamespace(request_id="req-1"),
-                )
-            ),
-            "schedule_revoke_event": stack.enter_context(patch.object(access_control.schedule, "schedule_revoke_event")),
-            "log_operation": stack.enter_context(patch.object(access_control.s3, "log_operation")),
-        }
-
-
-@pytest.fixture
-def group_grant_mocks():
-    """Mocks every AWS dependency of a successful group grant, keyed by function name."""
-    with ExitStack() as stack:
-        yield {
-            "describe_sso_instance": stack.enter_context(
-                patch.object(
-                    access_control.sso,
-                    "describe_sso_instance",
-                    return_value=SimpleNamespace(arn="arn:aws:sso:::instance/ssoins-1", identity_store_id="d-1234"),
-                )
-            ),
-            "get_user_principal_id_by_email": stack.enter_context(
-                patch.object(access_control.sso, "get_user_principal_id_by_email", return_value=("u-resolved", False))
-            ),
-            "is_user_in_group": stack.enter_context(patch.object(access_control.sso, "is_user_in_group", return_value=None)),
-            "add_user_to_a_group": stack.enter_context(
-                patch.object(access_control.sso, "add_user_to_a_group", return_value={"MembershipId": "m-1"})
-            ),
-            "schedule_group_revoke_event": stack.enter_context(patch.object(access_control.schedule, "schedule_group_revoke_event")),
-            "log_operation": stack.enter_context(patch.object(access_control.s3, "log_operation")),
-        }
-
-
-def test_execute_decision_logs_incomplete_entry_when_the_account_assignment_fails(execute_decision_info, account_grant_mocks):
-    """An approved request whose AWS call fails still leaves an "incomplete" entry."""
-    decision = AccessRequestDecision(grant=True, reason=DecisionReason.SelfApproval, based_on_statements=frozenset())
-    account_grant_mocks["get_user_principal_id_by_email"].return_value = ("u-resolved", True)
-    account_grant_mocks["create_account_assignment_and_wait_for_result"].side_effect = RuntimeError("boom: throttled")
-
-    with pytest.raises(RuntimeError, match="boom"):
-        execute_decision(decision=decision, **execute_decision_info)
-
-    account_grant_mocks["log_operation"].assert_called_once()
-    audit_entry = account_grant_mocks["log_operation"].call_args.kwargs["audit_entry"]
-    assert audit_entry.operation_type == "incomplete"
-    assert audit_entry.sso_user_principal_id == "u-resolved"
-    assert audit_entry.secondary_domain_was_used is True
-    # Matches the role_name a "grant" entry carries once the permission set is resolved.
-    assert audit_entry.role_name == "ResolvedPermissionSet"
-    assert audit_entry.error_message == "boom: throttled"
-
-
-def test_execute_decision_writes_no_incomplete_entry_for_a_racing_grant_conflict(execute_decision_info, account_grant_mocks):
-    """#212: the racing click's grant succeeded and audits itself; the loser only re-raises."""
-    decision = AccessRequestDecision(grant=True, reason=DecisionReason.SelfApproval, based_on_statements=frozenset())
-    conflict = botocore.exceptions.ClientError({"Error": {"Code": "ConflictException"}}, "CreateAccountAssignment")
-    account_grant_mocks["create_account_assignment_and_wait_for_result"].side_effect = conflict
-
-    with pytest.raises(botocore.exceptions.ClientError):
-        execute_decision(decision=decision, **execute_decision_info)
-
-    account_grant_mocks["log_operation"].assert_not_called()
-
-
-def test_execute_decision_incomplete_falls_back_to_requested_permission_set_name(execute_decision_info, account_grant_mocks):
-    decision = AccessRequestDecision(grant=True, reason=DecisionReason.SelfApproval, based_on_statements=frozenset())
-    account_grant_mocks["get_permission_set_by_name"].side_effect = RuntimeError("permission set not found")
-
-    with pytest.raises(RuntimeError, match="permission set not found"):
-        execute_decision(decision=decision, **execute_decision_info)
-
-    audit_entry = account_grant_mocks["log_operation"].call_args.kwargs["audit_entry"]
-    assert audit_entry.role_name == execute_decision_info["permission_set_name"]
-    assert audit_entry.secondary_domain_was_used is False
-
-
-def test_execute_decision_logs_grant_then_incomplete_when_revoke_scheduling_fails(execute_decision_info, account_grant_mocks):
-    decision = AccessRequestDecision(grant=True, reason=DecisionReason.SelfApproval, based_on_statements=frozenset())
-    account_grant_mocks["schedule_revoke_event"].side_effect = RuntimeError("scheduler throttled")
-
-    with pytest.raises(access_control.PostGrantError, match="scheduler throttled"):
-        execute_decision(decision=decision, **execute_decision_info)
-
-    entries = [c.kwargs["audit_entry"] for c in account_grant_mocks["log_operation"].call_args_list]
-    assert [e.operation_type for e in entries] == ["grant", "incomplete"]
-    assert entries[0].request_id == entries[1].request_id == "req-1"
-    assert entries[0].role_name == entries[1].role_name == "ResolvedPermissionSet"
-    assert entries[1].sso_user_principal_id == "u-resolved"
-    assert entries[1].error_message == "granted but revoke scheduling failed: scheduler throttled"
-
-
 @pytest.mark.parametrize("denial_reason", TERMINAL_DENIAL_REASONS)
 def test_execute_decision_on_group_request_logs_declined_entry_for_terminal_denial_reasons(denial_reason):
     """Group mirror of the account auto-deny test."""
@@ -1607,109 +1434,374 @@ def test_execute_decision_on_group_request_declined_audit_failure_does_not_raise
         assert _execute_group(decision) is None
 
 
-def test_execute_decision_on_group_request_logs_incomplete_entry_when_group_membership_fails(group_grant_mocks):
-    """Group mirror: a failed add-to-group still leaves an "incomplete" entry."""
-    decision = AccessRequestDecision(grant=True, reason=DecisionReason.SelfApproval, based_on_statements=frozenset())
-    group_grant_mocks["get_user_principal_id_by_email"].return_value = ("u-resolved", True)
-    group_grant_mocks["add_user_to_a_group"].side_effect = RuntimeError("boom: group not found")
-
-    with pytest.raises(RuntimeError, match="boom"):
-        _execute_group(decision)
-
-    group_grant_mocks["log_operation"].assert_called_once()
-    audit_entry = group_grant_mocks["log_operation"].call_args.kwargs["audit_entry"]
-    assert audit_entry.operation_type == "incomplete"
-    assert audit_entry.sso_user_principal_id == "u-resolved"
-    assert audit_entry.secondary_domain_was_used is True
-    assert audit_entry.group_membership_id == "NA"
-    assert "boom" in audit_entry.error_message
-
-
-def test_execute_decision_on_group_request_writes_no_incomplete_entry_for_a_racing_grant_conflict(group_grant_mocks):
-    decision = AccessRequestDecision(grant=True, reason=DecisionReason.SelfApproval, based_on_statements=frozenset())
-    conflict = botocore.exceptions.ClientError({"Error": {"Code": "ConflictException"}}, "CreateGroupMembership")
-    group_grant_mocks["add_user_to_a_group"].side_effect = conflict
-
-    with pytest.raises(botocore.exceptions.ClientError):
-        _execute_group(decision)
-
-    group_grant_mocks["log_operation"].assert_not_called()
+@pytest.fixture
+def account_grant_mocks():
+    """Mocks every AWS dependency of a successful account grant, keyed by function name."""
+    with ExitStack() as stack:
+        yield {
+            "describe_sso_instance": stack.enter_context(
+                patch.object(
+                    access_control.sso,
+                    "describe_sso_instance",
+                    return_value=SimpleNamespace(arn="arn:aws:sso:::instance/ssoins-1", identity_store_id="d-1234"),
+                )
+            ),
+            "get_permission_set_by_name": stack.enter_context(
+                patch.object(
+                    access_control.sso,
+                    "get_permission_set_by_name",
+                    return_value=SimpleNamespace(arn="arn:aws:sso:::permissionSet/ssoins-1/ps-1", name="ResolvedPermissionSet"),
+                )
+            ),
+            "get_user_principal_id_by_email": stack.enter_context(
+                patch.object(access_control.sso, "get_user_principal_id_by_email", return_value=("u-resolved", False))
+            ),
+            "grant": stack.enter_context(patch.object(access_control.sso, "grant_account_assignment", return_value=GRANTED)),
+            **_schedule_and_audit_mocks(stack),
+        }
 
 
-@pytest.mark.parametrize("already_in_group", [False, True])
-def test_execute_decision_on_group_request_logs_grant_then_incomplete_when_revoke_scheduling_fails(already_in_group, group_grant_mocks):
-    decision = AccessRequestDecision(grant=True, reason=DecisionReason.SelfApproval, based_on_statements=frozenset())
-    group_grant_mocks["is_user_in_group"].return_value = "m-1" if already_in_group else None
-    group_grant_mocks["schedule_group_revoke_event"].side_effect = RuntimeError("scheduler throttled")
+@pytest.fixture
+def group_grant_mocks():
+    """Mocks every AWS dependency of a successful group grant, keyed by function name."""
+    with ExitStack() as stack:
+        yield {
+            "describe_sso_instance": stack.enter_context(
+                patch.object(
+                    access_control.sso,
+                    "describe_sso_instance",
+                    return_value=SimpleNamespace(arn="arn:aws:sso:::instance/ssoins-1", identity_store_id="d-1234"),
+                )
+            ),
+            "get_user_principal_id_by_email": stack.enter_context(
+                patch.object(access_control.sso, "get_user_principal_id_by_email", return_value=("u-resolved", False))
+            ),
+            "grant": stack.enter_context(patch.object(access_control.sso, "grant_group_membership", return_value="m-1")),
+            **_schedule_and_audit_mocks(stack),
+        }
 
-    with pytest.raises(access_control.PostGrantError, match="scheduler throttled"):
-        _execute_group(decision)
 
-    assert group_grant_mocks["add_user_to_a_group"].called is not already_in_group
-    entries = [c.kwargs["audit_entry"] for c in group_grant_mocks["log_operation"].call_args_list]
-    assert [e.operation_type for e in entries] == ["grant", "incomplete"]
-    assert [e.request_source for e in entries] == ["slack", "slack"]
-    assert entries[0].group_membership_id == entries[1].group_membership_id == "m-1"
-    assert entries[1].error_message == "granted but revoke scheduling failed: scheduler throttled"
+def _schedule_and_audit_mocks(stack: ExitStack) -> dict:
+    return {
+        "create_revoke_schedule": stack.enter_context(patch.object(access_control.schedule, "create_revoke_schedule")),
+        "replace_older_revokes": stack.enter_context(patch.object(access_control.schedule, "replace_older_revokes", return_value=[])),
+        "delete_schedule": stack.enter_context(patch.object(access_control.schedule, "delete_schedule")),
+        "log_operation": stack.enter_context(patch.object(access_control.s3, "log_operation")),
+    }
 
 
 @pytest.fixture(params=["account", "group"])
 def grant_path(request, execute_decision_info):
-    """Account or group grant: its audit and schedule mocks, and a function that runs it."""
+    """Account or group grant: its mocks, and a function that runs it."""
     decision = AccessRequestDecision(grant=True, reason=DecisionReason.SelfApproval, based_on_statements=frozenset())
     if request.param == "account":
         mocks = request.getfixturevalue("account_grant_mocks")
-        return SimpleNamespace(
-            log=mocks["log_operation"],
-            schedule=mocks["schedule_revoke_event"],
-            run=lambda: execute_decision(decision=decision, **execute_decision_info),
-        )
+        return SimpleNamespace(kind="account", run=lambda: execute_decision(decision=decision, **execute_decision_info), **mocks)
     mocks = request.getfixturevalue("group_grant_mocks")
-    return SimpleNamespace(log=mocks["log_operation"], schedule=mocks["schedule_group_revoke_event"], run=lambda: _execute_group(decision))
+    return SimpleNamespace(kind="group", run=lambda: _execute_group(decision), **mocks)
+
+
+def _entries(log_operation: MagicMock) -> list:
+    return [c.kwargs["audit_entry"] for c in log_operation.call_args_list]
+
+
+def _new_schedule_name(grant_path) -> str:
+    return grant_path.create_revoke_schedule.call_args.args[1].schedule_name
+
+
+def test_a_confirmed_grant_schedules_first_then_replaces_older_revokes(grant_path):
+    old_event = object()
+    grant_path.replace_older_revokes.return_value = [old_event]
+    calls = MagicMock()
+    for name in ("create_revoke_schedule", "grant", "log_operation", "replace_older_revokes"):
+        calls.attach_mock(getattr(grant_path, name), name)
+
+    result = grant_path.run()
+
+    assert [c[0] for c in calls.mock_calls] == ["create_revoke_schedule", "grant", "log_operation", "replace_older_revokes"]
+    revoke_event, ends_at = grant_path.create_revoke_schedule.call_args.args[1:]
+    assert (revoke_event.channel_id, revoke_event.message_ts) == ("C123", "123.456")
+    assert grant_path.replace_older_revokes.call_args.args[1:] == (revoke_event, ends_at)
+    assert result == access_control.GrantResult(ends_at=ends_at, replaced=[old_event])
+    assert [e.operation_type for e in _entries(grant_path.log_operation)] == ["grant"]
+    grant_path.delete_schedule.assert_not_called()
+
+
+def test_a_failed_revoke_schedule_grants_nothing(grant_path):
+    grant_path.create_revoke_schedule.side_effect = RuntimeError("scheduler throttled")
+
+    with pytest.raises(RuntimeError, match="scheduler throttled"):
+        grant_path.run()
+
+    grant_path.grant.assert_not_called()
+    (entry,) = _entries(grant_path.log_operation)
+    assert (entry.operation_type, entry.error_message) == ("incomplete", "scheduler throttled")
+
+
+def test_a_confirmed_refusal_deletes_only_the_new_schedule(grant_path):
+    grant_path.grant.side_effect = access_control.sso.GrantRejected("AccessDeniedException")
+
+    with pytest.raises(access_control.sso.GrantRejected):
+        grant_path.run()
+
+    grant_path.delete_schedule.assert_called_once_with(access_control.schedule_client, _new_schedule_name(grant_path))
+    grant_path.replace_older_revokes.assert_not_called()
+    (entry,) = _entries(grant_path.log_operation)
+    assert (entry.operation_type, entry.error_message) == ("incomplete", "AccessDeniedException")
+    assert entry.sso_user_principal_id == "u-resolved"
+
+
+def test_a_refusal_still_raises_when_its_schedule_cannot_be_deleted(grant_path):
+    grant_path.grant.side_effect = access_control.sso.GrantRejected("AccessDeniedException")
+    grant_path.delete_schedule.side_effect = RuntimeError("scheduler down")
+
+    with pytest.raises(access_control.sso.GrantRejected):
+        grant_path.run()
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        botocore.exceptions.ReadTimeoutError(endpoint_url="https://sso"),
+        botocore.exceptions.ClientError(
+            {"Error": {"Code": "InternalServerException"}, "ResponseMetadata": {"HTTPStatusCode": 500}}, "Create"
+        ),
+        botocore.exceptions.ClientError({"Error": {"Code": "ConflictException"}, "ResponseMetadata": {"HTTPStatusCode": 409}}, "Create"),
+    ],
+)
+def test_an_unknown_outcome_keeps_every_revoke(grant_path, error):
+    """The create may have gone through behind a lost response, so no schedule may go."""
+    grant_path.grant.side_effect = error
+
+    result = grant_path.run()
+
+    assert result.unconfirmed == str(error)
+    assert not result.provisioning
+    grant_path.delete_schedule.assert_not_called()
+    grant_path.replace_older_revokes.assert_not_called()
+    (entry,) = _entries(grant_path.log_operation)
+    assert entry.operation_type == "incomplete"
+    assert entry.error_message == f"grant outcome unknown: {error}"
+
+
+def test_failing_to_delete_older_revokes_keeps_the_grant_and_warns(grant_path):
+    grant_path.replace_older_revokes.side_effect = RuntimeError("scheduler down")
+
+    result = grant_path.run()
+
+    assert not result.unconfirmed
+    assert result.replaced == []
+    assert result.warnings == [
+        "an earlier revoke of this access could not be removed, so access may end at that earlier time: scheduler down"
+    ]
 
 
 @pytest.mark.parametrize("incomplete_write_fails", [False, True])
-def test_grant_audit_failure_still_schedules_the_revocation(grant_path, incomplete_write_fails):
+def test_a_grant_audit_failure_still_replaces_older_revokes(grant_path, incomplete_write_fails):
     """#238: an S3 failure costs the audit record, never the expiry; the grant stays (fail-open)."""
     old_event = object()
-    grant_path.schedule.return_value = [old_event]
-    grant_path.log.side_effect = [RuntimeError("s3 down on grant"), RuntimeError("s3 down") if incomplete_write_fails else None]
-    calls = MagicMock()
-    calls.attach_mock(grant_path.log, "audit")
-    calls.attach_mock(grant_path.schedule, "schedule")
+    grant_path.replace_older_revokes.return_value = [old_event]
+    grant_path.log_operation.side_effect = [RuntimeError("s3 down on grant"), RuntimeError("s3 down") if incomplete_write_fails else None]
 
-    with (
-        patch.object(access_control.sso, "delete_account_assignment_and_wait_for_result") as mock_delete_assignment,
-        patch.object(access_control.sso, "remove_user_from_group") as mock_remove_from_group,
-        pytest.raises(access_control.AuditWriteError) as raised,
-    ):
-        grant_path.run()
+    result = grant_path.run()
 
-    assert not isinstance(raised.value, access_control.PostGrantError)
-    assert str(raised.value) == "s3 down on grant"
-    assert raised.value.replaced == [old_event]
-    assert [c[0] for c in calls.mock_calls] == ["audit", "schedule", "audit"]
-    entries = [c.kwargs["audit_entry"] for c in grant_path.log.call_args_list]
+    assert result.replaced == [old_event]
+    assert result.warnings == ["the audit record could not be written: s3 down on grant"]
+    entries = _entries(grant_path.log_operation)
     assert [e.operation_type for e in entries] == ["grant", "incomplete"]
     assert entries[1].error_message == "granted but grant audit write failed: s3 down on grant"
-    mock_delete_assignment.assert_not_called()
-    mock_remove_from_group.assert_not_called()
 
 
-def test_grant_audit_and_scheduling_failures_report_one_post_grant_error_naming_both(grant_path):
-    old_event = object()
-    grant_path.log.side_effect = [RuntimeError("s3 down on grant"), None]
-    grant_path.schedule.side_effect = access_control.PostGrantError("scheduler throttled", [old_event])
+def test_a_failure_before_the_schedule_falls_back_to_the_requested_permission_set_name(execute_decision_info, account_grant_mocks):
+    decision = AccessRequestDecision(grant=True, reason=DecisionReason.SelfApproval, based_on_statements=frozenset())
+    account_grant_mocks["get_permission_set_by_name"].side_effect = RuntimeError("permission set not found")
 
-    with pytest.raises(access_control.PostGrantError) as raised:
-        grant_path.run()
+    with pytest.raises(RuntimeError, match="permission set not found"):
+        execute_decision(decision=decision, **execute_decision_info)
 
-    assert str(raised.value) == "scheduler throttled; the grant audit record could not be written either: s3 down on grant"
-    assert raised.value.replaced == [old_event]
-    entries = [c.kwargs["audit_entry"] for c in grant_path.log.call_args_list]
-    assert [e.operation_type for e in entries] == ["grant", "incomplete"]
-    both = "granted but grant audit write failed: s3 down on grant; revoke scheduling failed: scheduler throttled"
-    assert entries[1].error_message == both
+    account_grant_mocks["create_revoke_schedule"].assert_not_called()
+    (entry,) = _entries(account_grant_mocks["log_operation"])
+    assert entry.role_name == execute_decision_info["permission_set_name"]
+    assert entry.secondary_domain_was_used is False
+
+
+def test_group_revoke_events_carry_no_membership_id(group_grant_mocks):
+    decision = AccessRequestDecision(grant=True, reason=DecisionReason.SelfApproval, based_on_statements=frozenset())
+
+    _execute_group(decision)
+
+    revoke_event = group_grant_mocks["create_revoke_schedule"].call_args.args[1]
+    assert "membership_id" not in json.loads(revoke_event.json())["group_assignment"]
+    (entry,) = _entries(group_grant_mocks["log_operation"])
+    assert entry.group_membership_id == "m-1"
+
+
+# ---------------------------------------------------------------------------
+# Fault injection against Identity Center itself, with the real sso grant calls
+# ---------------------------------------------------------------------------
+
+
+def _client_error(code: str, status: int, **extra: str) -> botocore.exceptions.ClientError:
+    return botocore.exceptions.ClientError({"Error": {"Code": code}, "ResponseMetadata": {"HTTPStatusCode": status}, **extra}, "Op")
+
+
+def _creation(status: str) -> dict:
+    return {
+        "AccountAssignmentCreationStatus": {
+            "Status": status,
+            "RequestId": "req-1",
+            "TargetId": "1233321",
+            "TargetType": "AWS_ACCOUNT",
+            "PermissionSetArn": "arn:aws:sso:::permissionSet/ssoins-1/ps-1",
+            "PrincipalType": "USER",
+            "PrincipalId": "u-resolved",
+            "FailureReason": "denied by Identity Center" if status == "FAILED" else None,
+        }
+    }
+
+
+@pytest.fixture
+def identity_center(monkeypatch):
+    """The real grant flow over mocked sso-admin and identitystore clients and an in-memory scheduler, 30 s before the deadline."""
+    clients = SimpleNamespace(sso=MagicMock(), identitystore=MagicMock(), scheduler=FakeScheduler(), log=MagicMock())
+    for name in ("sso_client", "sso_create_client"):
+        monkeypatch.setattr(access_control, name, clients.sso)
+    for name in ("identitystore_client", "identitystore_create_client"):
+        monkeypatch.setattr(access_control, name, clients.identitystore)
+    monkeypatch.setattr(access_control, "schedule_client", clients.scheduler)
+    instance = SimpleNamespace(arn="arn:aws:sso:::instance/ssoins-1", identity_store_id="d-1234")
+    monkeypatch.setattr(access_control.sso, "describe_sso_instance", lambda *_: instance)
+    permission_set = SimpleNamespace(arn="arn:aws:sso:::permissionSet/ssoins-1/ps-1", name="ps")
+    monkeypatch.setattr(access_control.sso, "get_permission_set_by_name", lambda *_: permission_set)
+    monkeypatch.setattr(access_control.sso, "get_user_principal_id_by_email", lambda **_: ("u-resolved", False))
+    monkeypatch.setattr(access_control.s3, "log_operation", clients.log)
+    monkeypatch.setattr(access_control.sso.time, "sleep", lambda _: None)
+    access_control.sso.start_deadline(MagicMock(get_remaining_time_in_millis=lambda: 90_000))
+
+    clients.sso.create_account_assignment.return_value = _creation("IN_PROGRESS")
+    clients.sso.describe_account_assignment_creation_status.return_value = _creation("SUCCEEDED")
+    clients.identitystore.get_group_membership_id.side_effect = _client_error("ResourceNotFoundException", 404)
+    return clients
+
+
+def _grant(kind: str, execute_decision_info: dict):  # noqa: ANN202
+    decision = AccessRequestDecision(grant=True, reason=DecisionReason.SelfApproval, based_on_statements=frozenset())
+    if kind == "account":
+        return execute_decision(decision=decision, **execute_decision_info)
+    return _execute_group(decision)
+
+
+def _earlier_revoke(identity_center, kind: str, execute_decision_info: dict) -> str:
+    """Seeds the revoke of an earlier grant of the same access, ending an hour before the new one."""
+    with patch.object(
+        access_control.schedule, "revoke_ends_at", return_value=access_control.schedule.revoke_ends_at(datetime.timedelta(0))
+    ):
+        _grant(kind, execute_decision_info)
+    identity_center.log.reset_mock()
+    return next(iter(identity_center.scheduler.schedules))
+
+
+ACCOUNT_FAULTS = {
+    "granted": ({}, "granted"),
+    "response lost": ({"create_account_assignment": botocore.exceptions.ReadTimeoutError(endpoint_url="https://sso")}, "unconfirmed"),
+    "5xx": ({"create_account_assignment": _client_error("InternalServerException", 500)}, "unconfirmed"),
+    "conflict": ({"create_account_assignment": _client_error("ConflictException", 409)}, "unconfirmed"),
+    "polling error": ({"describe_account_assignment_creation_status": _client_error("InternalServerException", 500)}, "unconfirmed"),
+    "deadline reached": ({"describe_account_assignment_creation_status": _creation("IN_PROGRESS")}, "provisioning"),
+    "refused": ({"create_account_assignment": _client_error("AccessDeniedException", 400)}, "rejected"),
+    "failed status": ({"describe_account_assignment_creation_status": _creation("FAILED")}, "rejected"),
+}
+GROUP_FAULTS = {
+    "granted": ({}, "granted"),
+    "already a member": ({"get_group_membership_id": {"MembershipId": "m-1"}}, "granted"),
+    "uniqueness conflict": (
+        {"create_group_membership": _client_error("ConflictException", 409, Reason="UNIQUENESS_CONSTRAINT_VIOLATION")},
+        "granted",
+    ),
+    "response lost": (
+        {"create_group_membership": botocore.exceptions.ReadTimeoutError(endpoint_url="https://identitystore")},
+        "unconfirmed",
+    ),
+    "concurrent modification": (
+        {"create_group_membership": _client_error("ConflictException", 409, Reason="CONCURRENT_MODIFICATION")},
+        "unconfirmed",
+    ),
+    "refused": ({"create_group_membership": _client_error("ValidationException", 400)}, "rejected"),
+}
+CASES = [("account", *case) for case in ACCOUNT_FAULTS.values()] + [("group", *case) for case in GROUP_FAULTS.values()]
+CASE_IDS = [f"account-{name}" for name in ACCOUNT_FAULTS] + [f"group-{name}" for name in GROUP_FAULTS]
+
+
+@pytest.mark.parametrize(("kind", "faults", "outcome"), CASES, ids=CASE_IDS)
+def test_grant_fault_injection(identity_center, execute_decision_info, kind, faults, outcome):  # noqa: PLR0913
+    """Only a confirmed grant replaces the earlier revoke; only a confirmed failure removes the new one."""
+    earlier = _earlier_revoke(identity_center, kind, execute_decision_info)
+    client = identity_center.sso if kind == "account" else identity_center.identitystore
+    if outcome == "provisioning":
+        access_control.sso.start_deadline(None)
+    for method, effect in faults.items():
+        mock = getattr(client, method)
+        mock.side_effect, mock.return_value = (effect, None) if isinstance(effect, Exception) else (None, effect)
+
+    if outcome == "rejected":
+        with pytest.raises(access_control.sso.GrantRejected):
+            _grant(kind, execute_decision_info)
+        assert list(identity_center.scheduler.schedules) == [earlier]
+        return
+    result = _grant(kind, execute_decision_info)
+
+    schedules = set(identity_center.scheduler.schedules)
+    entries = _entries(identity_center.log)
+    if outcome == "granted":
+        assert earlier not in schedules and len(schedules) == 1
+        assert [e.schedule_name for e in result.replaced] == [earlier]
+        assert [e.operation_type for e in entries] == ["grant"]
+        return
+    assert earlier in schedules and len(schedules) == 2  # noqa: PLR2004
+    assert result.replaced == []
+    assert [e.operation_type for e in entries] == ["incomplete"]
+    if outcome == "provisioning":
+        assert result.provisioning
+        assert entries[0].error_message == "provisioning still in progress at deadline"
+    else:
+        assert result.unconfirmed
+        assert entries[0].error_message.startswith("grant outcome unknown: ")
+
+
+@pytest.mark.parametrize("kind", ["account", "group"])
+def test_two_racing_grants_of_the_same_access_leave_exactly_one_revoke(identity_center, execute_decision_info, kind):
+    """The second grant runs entirely inside the first one's create call, so both schedules exist before either replaces."""
+    client, method = (
+        (identity_center.sso, "create_account_assignment")
+        if kind == "account"
+        else (identity_center.identitystore, "create_group_membership")
+    )
+    first_response = getattr(client, method).return_value
+    calls = []
+
+    def create(**_kwargs):  # noqa: ANN202
+        calls.append(1)
+        if len(calls) == 1:
+            _grant(kind, execute_decision_info)
+        return first_response
+
+    getattr(client, method).side_effect = create
+
+    _grant(kind, execute_decision_info)
+
+    assert len(calls) == 2  # noqa: PLR2004
+    assert len(identity_center.scheduler.schedules) == 1
+
+
+@pytest.mark.parametrize("kind", ["account", "group"])
+def test_failing_to_delete_the_earlier_revoke_keeps_it(identity_center, execute_decision_info, kind):
+    earlier = _earlier_revoke(identity_center, kind, execute_decision_info)
+    identity_center.scheduler.fail_delete.add(earlier)
+
+    result = _grant(kind, execute_decision_info)
+
+    assert earlier in identity_center.scheduler.schedules
+    assert result.warnings and "may end at that earlier time" in result.warnings[0]
 
 
 def test_audit_s3_client_is_bounded_well_inside_the_lambda_timeout():

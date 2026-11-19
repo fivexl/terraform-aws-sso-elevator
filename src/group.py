@@ -22,8 +22,8 @@ logger = config.get_logger(service="main")
 cfg = config.get_config()
 
 session = boto3._get_default_session()
-sso_client: SSOAdminClient = session.client("sso-admin")
-identity_store_client: IdentityStoreClient = session.client("identitystore")
+sso_client: SSOAdminClient = session.client("sso-admin", config=config.IDENTITY_CENTER_BOTO_CONFIG)
+identity_store_client: IdentityStoreClient = session.client("identitystore", config=config.IDENTITY_CENTER_BOTO_CONFIG)
 schedule_client: EventBridgeSchedulerClient = session.client("scheduler")
 sso_instance = sso.describe_sso_instance(sso_client, cfg.sso_instance_arn)
 identity_store_id = sso_instance.identity_store_id
@@ -96,9 +96,9 @@ def handle_request_for_group_access_submittion(
 
     # Called for denials too: one that ends the request is audited as "declined".
     # Auto-grants run before the outcome is shown, so a failure is never reported as success.
-    replaced, grant_error = [], None
+    result, grant_error = None, None
     try:
-        replaced = access_control.execute_decision_on_group_request(
+        result = access_control.execute_decision_on_group_request(
             group=group,
             permission_duration=request.permission_duration,
             approver=requester,
@@ -121,8 +121,7 @@ def handle_request_for_group_access_submittion(
         card=card,
         decided_by=slack_helpers.AUTO_APPROVAL_LABELS[decision.reason],
         auto=True,
-        duration=request.permission_duration,
-        replaced=replaced or [],
+        result=result,
         error=grant_error,
         dm_requester=dm_requester,
     )
@@ -187,9 +186,9 @@ def handle_group_button_click(payload: slack_helpers.ButtonClickedPayload, clien
         client, payload.channel_id, payload.thread_ts, card, slack_helpers.RequestState.processing(decided_by)
     )
 
-    replaced, grant_error = [], None
+    result, grant_error = None, None
     try:
-        replaced = access_control.execute_decision_on_group_request(
+        result = access_control.execute_decision_on_group_request(
             decision=decision,
             group=sso.describe_group(identity_store_id, request.group_id, identity_store_client),
             permission_duration=request.permission_duration,
@@ -201,11 +200,6 @@ def handle_group_button_click(payload: slack_helpers.ButtonClickedPayload, clien
             message_ts=payload.thread_ts,
         )
     except Exception as e:  # noqa: BLE001
-        if sso.is_grant_conflict(e):
-            # See main.handle_button_click: the racing grant owns the card.
-            logger.warning(f"Another grant for this request is already running: {e}")
-            slack_helpers.post_thread_reply(client, payload.channel_id, payload.thread_ts, slack_helpers.grant_conflict_reply(approver.id))
-            return None
         grant_error = e
         logger.exception(f"execute_decision_on_group_request failed: {e}", extra={"decision": decision.dict()})
 
@@ -216,8 +210,7 @@ def handle_group_button_click(payload: slack_helpers.ButtonClickedPayload, clien
         card=card,
         decided_by=decided_by,
         auto=False,
-        duration=request.permission_duration,
-        replaced=replaced or [],
+        result=result,
         error=grant_error,
         dm_requester=dm_requester,
     )

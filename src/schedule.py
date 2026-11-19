@@ -1,7 +1,7 @@
 import json
+import re
 import secrets
 from datetime import datetime, timedelta, timezone
-from typing import Literal
 
 import botocore.exceptions
 import jmespath as jp
@@ -13,9 +13,7 @@ from mypy_boto3_scheduler import type_defs as scheduler_type_defs
 from pydantic import ValidationError
 
 import config
-import entities
 import sso
-from errors import PostGrantError
 from events import (
     ApproverNotificationEvent,
     DiscardButtonsEvent,
@@ -70,31 +68,33 @@ def get_schedules(client: EventBridgeSchedulerClient) -> list[scheduler_type_def
         for schedule_name in schedules_names:
             if not schedule_name:
                 continue
-            full_schedule = client.get_schedule(GroupName=cfg.schedule_group_name, Name=schedule_name)
+            try:
+                full_schedule = client.get_schedule(GroupName=cfg.schedule_group_name, Name=schedule_name)
+            except botocore.exceptions.ClientError as e:
+                # Deleted since it was listed, e.g. by a racing grant that replaced it.
+                if jp.search("Error.Code", e.response) != "ResourceNotFoundException":
+                    raise
+                continue
             scheduled_events.append(full_schedule)
     return scheduled_events
 
 
+def _parse_revoke_schedule(
+    full_schedule: scheduler_type_defs.GetScheduleOutputTypeDef,
+) -> ScheduledRevokeEvent | ScheduledGroupRevokeEvent | None:
+    if full_schedule["Name"].startswith("discard-buttons"):
+        return None
+    event = json.loads(jp.search("Target.Input", full_schedule))
+    try:
+        event = Event.model_validate(event)
+    except ValidationError as e:
+        logger.warning("Got unexpected event", extra={"event": event, "error": e})
+        return None
+    return event.root if isinstance(event.root, (ScheduledRevokeEvent, ScheduledGroupRevokeEvent)) else None
+
+
 def get_scheduled_events(client: EventBridgeSchedulerClient) -> list[ScheduledRevokeEvent | ScheduledGroupRevokeEvent]:
-    scheduled_events = get_schedules(client)
-    logger.debug("Scheduled events", extra={"scheduled_events": scheduled_events})
-    scheduled_revoke_events: list[ScheduledRevokeEvent | ScheduledGroupRevokeEvent] = []
-    for full_schedule in scheduled_events:
-        if full_schedule["Name"].startswith("discard-buttons"):
-            continue
-
-        event = json.loads(jp.search("Target.Input", full_schedule))
-
-        try:
-            event = Event.model_validate(event)
-        except ValidationError as e:
-            logger.warning("Got unexpected event", extra={"event": event, "error": e})
-            continue
-
-        if isinstance(event.root, ScheduledRevokeEvent):
-            scheduled_revoke_events.append(event.root)
-        elif isinstance(event.root, ScheduledGroupRevokeEvent):
-            scheduled_revoke_events.append(event.root)
+    scheduled_revoke_events = [event for full_schedule in get_schedules(client) if (event := _parse_revoke_schedule(full_schedule))]
     logger.debug("Scheduled revoke events", extra={"scheduled_revoke_events": scheduled_revoke_events})
     return scheduled_revoke_events
 
@@ -110,20 +110,37 @@ def delete_schedule(client: EventBridgeSchedulerClient, schedule_name: str) -> N
             raise e
 
 
-def get_and_delete_scheduled_revoke_event_if_already_exist(
-    client: EventBridgeSchedulerClient,
-    event: sso.UserAccountAssignment | sso.GroupAssignment,
+def revoke_target(event: RevokeEvent | GroupRevokeEvent) -> sso.UserAccountAssignment | sso.GroupAssignment:
+    return event.group_assignment if isinstance(event, GroupRevokeEvent) else event.user_account_assignment
+
+
+def _schedule_expiry(full_schedule: scheduler_type_defs.GetScheduleOutputTypeDef) -> datetime | None:
+    # Revoke schedules are one-time "at(...)" expressions in UTC, the default when no timezone is set.
+    match = re.fullmatch(r"at\((.+)\)", full_schedule.get("ScheduleExpression", ""))
+    try:
+        return datetime.fromisoformat(match.group(1)).replace(tzinfo=timezone.utc) if match else None
+    except ValueError:
+        return None
+
+
+def replace_older_revokes(
+    client: EventBridgeSchedulerClient, revoke_event: RevokeEvent | GroupRevokeEvent, ends_at: datetime
 ) -> list[RevokeEvent | GroupRevokeEvent]:
-    """Deletes the revoke schedules for this exact assignment and returns their events."""
+    """After a confirmed grant: deletes the other revokes of the same access that fire at or before ends_at,
+    and returns their events. The name breaks ties, so of two racing grants exactly one schedule survives."""
     replaced: list[RevokeEvent | GroupRevokeEvent] = []
-    for scheduled_event in get_scheduled_events(client):
-        logger.debug("Checking if schedule already exist", extra={"scheduled_event": scheduled_event})
-        if (isinstance(scheduled_event, ScheduledRevokeEvent) and scheduled_event.revoke_event.user_account_assignment == event) or (
-            isinstance(scheduled_event, ScheduledGroupRevokeEvent) and scheduled_event.revoke_event.group_assignment == event
-        ):
-            logger.info("Schedule already exist, deleting it", extra={"schedule_name": scheduled_event.revoke_event.schedule_name})
-            delete_schedule(client, scheduled_event.revoke_event.schedule_name)
-            replaced.append(scheduled_event.revoke_event)
+    for full_schedule in get_schedules(client):
+        scheduled = _parse_revoke_schedule(full_schedule)
+        expiry = _schedule_expiry(full_schedule)
+        if scheduled is None or expiry is None:
+            continue
+        event = scheduled.revoke_event
+        if event.schedule_name == revoke_event.schedule_name or not sso.same_access(revoke_target(event), revoke_target(revoke_event)):
+            continue
+        if (expiry, event.schedule_name) <= (ends_at, revoke_event.schedule_name):
+            logger.info("Replacing an earlier revoke of the same access", extra={"schedule_name": event.schedule_name})
+            delete_schedule(client, event.schedule_name)
+            replaced.append(event)
     return replaced
 
 
@@ -141,84 +158,28 @@ def revoke_schedule_name() -> str:
     return cfg.revoker_function_name[: SCHEDULE_NAME_MAX_LENGTH - len(suffix)] + suffix
 
 
-def _create_revoke_schedule(
-    schedule_client: EventBridgeSchedulerClient,
-    action: str,
-    revoke_event: RevokeEvent | GroupRevokeEvent,
-    replaced: list[RevokeEvent | GroupRevokeEvent],
-) -> None:
-    logger.debug("Creating schedule", extra={"revoke_event": revoke_event})
-    try:
-        schedule_client.create_schedule(
-            ActionAfterCompletion="DELETE",
-            FlexibleTimeWindow={"Mode": "OFF"},
-            Name=revoke_event.schedule_name,
-            GroupName=cfg.schedule_group_name,
-            ScheduleExpression=event_bridge_schedule_after(revoke_event.permission_duration),
-            State="ENABLED",
-            Target=scheduler_type_defs.TargetTypeDef(
-                Arn=cfg.revoker_function_arn,
-                RoleArn=cfg.schedule_policy_arn,
-                Input=json.dumps({"action": action, "revoke_event": revoke_event.json()}),
-            ),
-        )
-    except Exception as e:
-        # The replaced schedules are deleted already: the caller must still mark their requests Extended.
-        raise PostGrantError(str(e), replaced) from e
+def revoke_ends_at(permission_duration: timedelta) -> datetime:
+    """Whole seconds, the precision a schedule expression keeps, so replacement compares like with like."""
+    return (datetime.now(timezone.utc) + permission_duration).replace(microsecond=0)
 
 
-def schedule_revoke_event(  # noqa: PLR0913
-    schedule_client: EventBridgeSchedulerClient,
-    permission_duration: timedelta,
-    approver: entities.slack.User,
-    requester: entities.slack.User,
-    user_account_assignment: sso.UserAccountAssignment,
-    channel_id: str,
-    message_ts: str,
-    request_source: Literal["slack", "cli"],
-) -> list[RevokeEvent | GroupRevokeEvent]:
-    """Returns the revoke events this one replaced."""
-    logger.info("Scheduling revoke event")
-    schedule_name = revoke_schedule_name()
-    replaced = get_and_delete_scheduled_revoke_event_if_already_exist(schedule_client, user_account_assignment)
-    revoke_event = RevokeEvent(
-        schedule_name=schedule_name,
-        approver=approver,
-        requester=requester,
-        user_account_assignment=user_account_assignment,
-        permission_duration=permission_duration,
-        channel_id=channel_id,
-        message_ts=message_ts,
-        request_source=request_source,
+def create_revoke_schedule(client: EventBridgeSchedulerClient, revoke_event: RevokeEvent | GroupRevokeEvent, ends_at: datetime) -> None:
+    """Leaves other revokes of the same access in place: replace_older_revokes removes them once the grant is confirmed."""
+    action = "event_bridge_group_revoke" if isinstance(revoke_event, GroupRevokeEvent) else "event_bridge_revoke"
+    logger.info("Scheduling revoke event", extra={"schedule_name": revoke_event.schedule_name, "ends_at": ends_at})
+    client.create_schedule(
+        ActionAfterCompletion="DELETE",
+        FlexibleTimeWindow={"Mode": "OFF"},
+        Name=revoke_event.schedule_name,
+        GroupName=cfg.schedule_group_name,
+        ScheduleExpression=f"at({ends_at.astimezone(timezone.utc).replace(tzinfo=None).isoformat()})",
+        State="ENABLED",
+        Target=scheduler_type_defs.TargetTypeDef(
+            Arn=cfg.revoker_function_arn,
+            RoleArn=cfg.schedule_policy_arn,
+            Input=json.dumps({"action": action, "revoke_event": revoke_event.json()}),
+        ),
     )
-    _create_revoke_schedule(schedule_client, "event_bridge_revoke", revoke_event, replaced)
-    return replaced
-
-
-def schedule_group_revoke_event(  # noqa: PLR0913
-    schedule_client: EventBridgeSchedulerClient,
-    permission_duration: timedelta,
-    approver: entities.slack.User,
-    requester: entities.slack.User,
-    group_assignment: sso.GroupAssignment,
-    channel_id: str,
-    message_ts: str,
-) -> list[RevokeEvent | GroupRevokeEvent]:
-    """Returns the revoke events this one replaced."""
-    logger.info("Scheduling revoke event")
-    schedule_name = revoke_schedule_name()
-    revoke_event = GroupRevokeEvent(
-        schedule_name=schedule_name,
-        approver=approver,
-        requester=requester,
-        group_assignment=group_assignment,
-        permission_duration=permission_duration,
-        channel_id=channel_id,
-        message_ts=message_ts,
-    )
-    replaced = get_and_delete_scheduled_revoke_event_if_already_exist(schedule_client, group_assignment)
-    _create_revoke_schedule(schedule_client, "event_bridge_group_revoke", revoke_event, replaced)
-    return replaced
 
 
 def schedule_discard_buttons_event(

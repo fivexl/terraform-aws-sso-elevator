@@ -263,16 +263,208 @@ def test_find_user_principal_id_by_email_strict_same_user_repeated_email_is_not_
     assert sso.find_user_principal_id_by_email_strict("jane.smith@company.com", list_of_users) == "u-1"
 
 
+# ---------------------------------------------------------------------------
+# Granting against a deadline
+# ---------------------------------------------------------------------------
+
+ASSIGNMENT = sso.UserAccountAssignment(instance_arn="i", account_id="111111111111", permission_set_arn="ps", user_principal_id="u-1")
+GROUP_ASSIGNMENT = sso.GroupAssignment(group_name="g", group_id="g-1", user_principal_id="u-1", identity_store_id="d-1")
+
+
+def _client_error(code: str, status: int, operation: str = "CreateAccountAssignment", **extra: str) -> ClientError:
+    return ClientError({"Error": {"Code": code}, "ResponseMetadata": {"HTTPStatusCode": status}, **extra}, operation)
+
+
+def _status(status: str, request_id: str = "r-1", **overrides: str) -> dict:
+    return {
+        "Status": status,
+        "RequestId": request_id,
+        "TargetId": "111111111111",
+        "TargetType": "AWS_ACCOUNT",
+        "PermissionSetArn": "ps",
+        "PrincipalType": "USER",
+        "PrincipalId": "u-1",
+        **overrides,
+    }
+
+
+@pytest.fixture
+def deadline(monkeypatch):  # noqa: ANN001, ANN201
+    """Sets the invocation deadline this many seconds ahead, without sleeping between polls."""
+    monkeypatch.setattr(sso.time, "sleep", lambda _: None)
+
+    def start(seconds: float) -> None:
+        context = MagicMock(get_remaining_time_in_millis=lambda: (seconds + sso.DEADLINE_MARGIN_SECONDS) * 1000)
+        sso.start_deadline(context)
+
+    return start
+
+
 @pytest.mark.parametrize(
-    ("error", "expected"),
+    ("error", "refused"),
     [
-        (ClientError({"Error": {"Code": "ConflictException"}}, "CreateAccountAssignment"), True),
-        (ClientError({"Error": {"Code": "ConflictException"}}, "CreateGroupMembership"), True),
-        (ClientError({"Error": {"Code": "ConflictException"}}, "DeleteAccountAssignment"), False),
-        (ClientError({"Error": {"Code": "AccessDeniedException"}}, "CreateAccountAssignment"), False),
-        (RuntimeError("ConflictException"), False),
-        (errors.PostGrantError("ConflictException"), False),
+        (_client_error("AccessDeniedException", 400), True),
+        (_client_error("ThrottlingException", 400), True),
+        (_client_error("ConflictException", 409), False),
+        (_client_error("InternalServerException", 500), False),
+        (RuntimeError("read timeout"), False),
     ],
 )
-def test_is_grant_conflict_matches_only_a_conflict_from_the_create_call(error, expected):  # noqa: ANN001
-    assert sso.is_grant_conflict(error) is expected
+def test_only_a_4xx_other_than_a_conflict_proves_a_create_was_refused(error, refused):  # noqa: ANN001
+    assert sso.is_refusal(error) is refused
+
+
+def test_start_deadline_keeps_the_margin_and_honours_a_shorter_budget():
+    context = MagicMock(get_remaining_time_in_millis=lambda: 600_000)
+    sso.start_deadline(context)
+    assert 539 < sso.seconds_left() <= 540
+    sso.start_deadline(context, budget_seconds=25)
+    assert 24 < sso.seconds_left() <= 25
+
+
+def test_without_a_context_nothing_waits():
+    sso.start_deadline(None)
+    assert sso.seconds_left() == 0
+
+
+def test_grant_account_assignment_polls_until_it_succeeds(deadline):  # noqa: ANN001
+    deadline(30)
+    client = MagicMock()
+    client.create_account_assignment.return_value = {"AccountAssignmentCreationStatus": _status("IN_PROGRESS")}
+    client.describe_account_assignment_creation_status.side_effect = [
+        {"AccountAssignmentCreationStatus": _status("IN_PROGRESS")},
+        {"AccountAssignmentCreationStatus": _status("SUCCEEDED")},
+    ]
+
+    assert sso.grant_account_assignment(client, client, ASSIGNMENT).status == "SUCCEEDED"
+
+
+def test_grant_account_assignment_stops_waiting_at_the_deadline(deadline):  # noqa: ANN001
+    deadline(0)
+    client = MagicMock()
+    client.create_account_assignment.return_value = {"AccountAssignmentCreationStatus": _status("IN_PROGRESS")}
+    client.describe_account_assignment_creation_status.return_value = {"AccountAssignmentCreationStatus": _status("IN_PROGRESS")}
+
+    assert sso.grant_account_assignment(client, client, ASSIGNMENT).status == "IN_PROGRESS"
+    client.describe_account_assignment_creation_status.assert_called_once()
+
+
+def test_grant_account_assignment_rejects_a_failed_creation(deadline):  # noqa: ANN001
+    deadline(30)
+    client = MagicMock()
+    client.create_account_assignment.return_value = {"AccountAssignmentCreationStatus": _status("FAILED", FailureReason="nope")}
+
+    with pytest.raises(sso.GrantRejected, match="nope"):
+        sso.grant_account_assignment(client, client, ASSIGNMENT)
+
+
+def test_grant_account_assignment_rejects_a_refused_create():
+    client = MagicMock()
+    client.create_account_assignment.side_effect = _client_error("ValidationException", 400)
+
+    with pytest.raises(sso.GrantRejected):
+        sso.grant_account_assignment(client, client, ASSIGNMENT)
+
+
+@pytest.mark.parametrize("error", [_client_error("ConflictException", 409), _client_error("InternalServerException", 500)])
+def test_grant_account_assignment_leaves_an_unknown_create_outcome_unclassified(error):  # noqa: ANN001
+    client = MagicMock()
+    client.create_account_assignment.side_effect = error
+
+    with pytest.raises(ClientError):
+        sso.grant_account_assignment(client, client, ASSIGNMENT)
+
+
+def test_grant_account_assignment_sends_the_create_through_the_create_client(deadline):  # noqa: ANN001
+    deadline(30)
+    create_client, client = MagicMock(), MagicMock()
+    create_client.create_account_assignment.return_value = {"AccountAssignmentCreationStatus": _status("SUCCEEDED")}
+
+    sso.grant_account_assignment(create_client, client, ASSIGNMENT)
+
+    client.create_account_assignment.assert_not_called()
+
+
+def test_deletion_still_in_progress_at_the_deadline_raises(deadline):  # noqa: ANN001
+    """The revoker's async retries run the event again; the card must not say Access ended yet."""
+    deadline(0)
+    client = MagicMock()
+    client.delete_account_assignment.return_value = {"AccountAssignmentDeletionStatus": _status("IN_PROGRESS")}
+    client.describe_account_assignment_deletion_status.return_value = {"AccountAssignmentDeletionStatus": _status("IN_PROGRESS")}
+
+    with pytest.raises(errors.AccountAssignmentError, match="IN_PROGRESS"):
+        sso.delete_account_assignment_and_wait_for_result(client, ASSIGNMENT)
+
+
+def test_grant_group_membership_counts_an_existing_membership_as_granted():
+    client = MagicMock()
+    client.get_group_membership_id.return_value = {"MembershipId": "m-1"}
+
+    sso.grant_group_membership(client, client, GROUP_ASSIGNMENT)
+
+    client.create_group_membership.assert_not_called()
+
+
+def test_grant_group_membership_counts_a_uniqueness_conflict_as_granted():
+    client = MagicMock()
+    client.get_group_membership_id.side_effect = _client_error("ResourceNotFoundException", 400, "GetGroupMembershipId")
+    client.create_group_membership.side_effect = _client_error(
+        "ConflictException", 409, "CreateGroupMembership", Reason="UNIQUENESS_CONSTRAINT_VIOLATION"
+    )
+
+    sso.grant_group_membership(client, client, GROUP_ASSIGNMENT)
+
+
+def test_grant_group_membership_leaves_a_concurrent_modification_unknown():
+    client = MagicMock()
+    client.get_group_membership_id.side_effect = _client_error("ResourceNotFoundException", 400, "GetGroupMembershipId")
+    client.create_group_membership.side_effect = _client_error(
+        "ConflictException", 409, "CreateGroupMembership", Reason="CONCURRENT_MODIFICATION"
+    )
+
+    with pytest.raises(ClientError):
+        sso.grant_group_membership(client, client, GROUP_ASSIGNMENT)
+
+
+def test_grant_group_membership_rejects_when_the_pre_check_fails():
+    """Nothing was created yet, so the outcome is a confirmed failure."""
+    client = MagicMock()
+    client.get_group_membership_id.side_effect = _client_error("InternalServerException", 500, "GetGroupMembershipId")
+
+    with pytest.raises(sso.GrantRejected):
+        sso.grant_group_membership(client, client, GROUP_ASSIGNMENT)
+    client.create_group_membership.assert_not_called()
+
+
+def test_account_assignment_creation_in_flight_matches_only_this_assignment():
+    client = MagicMock()
+    client.get_paginator.return_value.paginate.return_value = [
+        {"AccountAssignmentsCreationStatus": [{"RequestId": "a"}, {"RequestId": "b"}]}
+    ]
+    client.describe_account_assignment_creation_status.side_effect = [
+        {"AccountAssignmentCreationStatus": _status("IN_PROGRESS", "a", PrincipalId="someone-else")},
+        {"AccountAssignmentCreationStatus": _status("IN_PROGRESS", "b")},
+    ]
+
+    assert sso.account_assignment_creation_in_flight(client, ASSIGNMENT) is True
+
+
+def test_account_assignment_creation_in_flight_is_false_with_nothing_matching():
+    client = MagicMock()
+    client.get_paginator.return_value.paginate.return_value = [{"AccountAssignmentsCreationStatus": [{"RequestId": "a"}]}]
+    client.describe_account_assignment_creation_status.return_value = {
+        "AccountAssignmentCreationStatus": _status("IN_PROGRESS", "a", PermissionSetArn="other")
+    }
+
+    assert sso.account_assignment_creation_in_flight(client, ASSIGNMENT) is False
+
+
+def test_same_access_ignores_names_and_compares_users():
+    renamed = sso.GroupAssignment(group_name="renamed", group_id="g-1", user_principal_id="u-1", identity_store_id="d-1")
+    other_user = sso.GroupAssignment(group_name="g", group_id="g-1", user_principal_id="u-2", identity_store_id="d-1")
+    listed = sso.AccountAssignment(account_id="111111111111", permission_set_arn="ps", principal_id="u-1", principal_type="USER")
+
+    assert sso.same_access(GROUP_ASSIGNMENT, renamed)
+    assert not sso.same_access(GROUP_ASSIGNMENT, other_user)
+    assert sso.same_access(ASSIGNMENT, listed)
+    assert not sso.same_access(ASSIGNMENT, GROUP_ASSIGNMENT)

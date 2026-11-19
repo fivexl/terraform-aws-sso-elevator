@@ -96,15 +96,6 @@ Known weaknesses we chose not to fix, and why. Report anything not listed here a
   then the record. A grant whose audit write failed shows a warning in its Slack thread and, when
   S3 accepts it, an `incomplete` entry.
 
-### Access Outlives Its Expiry When Both Audit and Scheduling Fail
-
-- **What.** If the grant audit write and the revocation schedule both fail, nothing revokes the
-  access at its end time. It lasts until the next reconciliation sweep (daily by default).
-- **Why accepted.** Rolling the grant back can fail too, and for a group it would remove a
-  membership the user may have had before the request.
-- **Mitigation.** Slack marks the request as not scheduled and says the inconsistency check will
-  remove it. Revoke it manually for a faster end.
-
 ## Closed
 
 ### Direct Lambda Invoke Could Forge a CLI Identity (Fixed in 5.0.0)
@@ -113,3 +104,9 @@ Before 5.0.0 the Lambda took the CLI caller's identity from the API Gateway even
 allowed `lambda:InvokeFunction` on it could invoke it directly with an event naming another
 user. The CLI now sends a presigned `sts:GetCallerIdentity` proof, and the Lambda takes the
 identity from STS's answer.
+
+### Access Could Outlive Its Expiry When Scheduling Failed (Fixed After 5.0.1)
+
+Up to 5.0.1 the requester granted first and scheduled the revocation last, so a failed schedule
+or a Lambda timeout during the grant left access live until the next reconciliation sweep. The
+revocation is now scheduled before the grant, and nothing is granted if scheduling fails.
