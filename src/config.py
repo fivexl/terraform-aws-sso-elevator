@@ -197,6 +197,9 @@ class Config(BaseSettings):
     requester_function_name: str = ""
     requester_alias_name: str = ""
 
+    # The requester's DynamoDB table (dynamodb.tf). Only the requester sets it.
+    requester_table_name: str = ""
+
     log_level: str = "INFO"
     slack_app_log_level: str = "INFO"
     statements: frozenset[Statement]

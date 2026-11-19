@@ -196,3 +196,13 @@ def test_request_without_timestamp_header_is_rejected(snap_start):
 def test_ssl_check_needs_no_signature(snap_start):
     request = BoltRequest(body=urlencode({"ssl_check": "1", "token": "x"}), headers={"content-type": ["application/x-www-form-urlencoded"]})
     assert snap_start.main.app.dispatch(request).status == 200
+
+
+def test_restore_hook_warms_the_dynamodb_connection_best_effort(snap_start):
+    main = snap_start.main
+    _restore(snap_start)
+    snap_start.ssm.delete_item.assert_called_once_with(TableName=main.cfg.requester_table_name, Key={"pk": {"S": "warmup"}})
+
+    snap_start.ssm.delete_item.side_effect = RuntimeError("ConnectTimeoutError")
+    snap_start.hooks[0]()  # a failed warm-up doesn't fail the restore
+    assert main.slack_auth.signing_secret == "secret-restored"

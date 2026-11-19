@@ -8,6 +8,7 @@
 - **EventBridge Scheduler** one-time schedules (group `schedule_group_name`). Each grant gets one that revokes it. Each pending request gets a reminder for approvers and an expiry that removes the Approve/Discard buttons after `request_expiration_hours`.
 - **EventBridge rules** that start the revoker on `schedule_expression` (revocation sweep, default nightly at 23:00 UTC) and `schedule_expression_for_check_on_inconsistency` (warning only, default every 2 hours).
 - **Config bucket** (`config_s3_bucket_name` output): the approval rules (`config/approval-config.json`, written by Terraform) and the requester's cache. Approval rules live here rather than in Lambda environment variables because those are capped at 4 KB in total, which large rule sets exceed.
+- **DynamoDB table** named after `requester_lambda_name`: short-lived requester state, such as [deferred Slack runs](#deferred-slack-runs).
 - **Audit bucket** ([audit.md](audit.md)).
 - **SSM parameters** holding the Slack bot token and signing secret ([slack.md](slack.md)).
 
@@ -26,6 +27,40 @@
 
 The sweep is the safety net for everything else. It catches an assignment made by hand and a scheduled revocation that failed every retry (a one-time schedule deletes itself after firing). In each case access ends at the next sweep at the latest.
 
+## Deferred Slack Runs
+
+Slack drops a request that is not answered within 3 seconds. So the requester answers first and does the slow work (Approve, Discard, form submissions, loading the form's options) in a second, asynchronous invocation of itself. Bolt calls these lazy listeners.
+
+That second invocation carries no Slack secret:
+
+1. After checking Slack's signature, the requester stores the request body in its DynamoDB table, named after `requester_lambda_name`. It drops Slack's verification `token`, `response_url` and `response_urls` first, and signs the result with the Slack signing secret. Slack's own signature and timestamp are not stored.
+2. It invokes itself with a reference message that names the stored item.
+3. The deferred run deletes the item as it reads it, so a redelivered message finds nothing and does nothing. The rebuilt request then passes the same signature check as any Slack request, so an item older than 5 minutes, or one written without the signing secret, is rejected.
+
+Items expire after an hour. Lambda drops an asynchronous event older than 4 minutes, which keeps it inside the signature window.
+
+If the item cannot be stored, or Lambda rejects the invoke, nothing runs. A button click gets an ephemeral "Could not process your click right now, please try again", and its buttons stay live. A shortcut or form gets a direct message, "Could not submit your access request right now, please try again"; the typed input is lost. If the invoke times out, the item is kept and the user is told "Your click may not have gone through; if nothing happens within a minute, try again."
+
+### Dead-Letter Messages
+
+With `aws_sns_topic_subscription_email` set, a deferred run that fails, or that Lambda drops, sends its event to the dead-letter SNS topic. For the requester that event is only the reference message:
+
+```json
+{
+  "source": "sso-elevator/requester-lazy-ref",
+  "version": 1,
+  "lazy_ref": "lazy#<32 hex characters>",
+  "listener": "handle_button_click",
+  "slack_user_id": "U0123ABCD",
+  "channel_id": "C0123ABCD",
+  "message_ts": "1700000000.000100"
+}
+```
+
+`channel_id` and `message_ts` are present for a button click only. The requester's logs name each run by the last 8 characters of `lazy_ref`. The item itself cannot be read back: the requester has no read access to the table, and the item is gone once its run starts or its hour is up. Revoker and attribute-syncer dead-letter messages are unchanged.
+
+At DEBUG, Slack Bolt logs every incoming Slack request in full, including the verification token and response URLs. `log_level` does not reach Bolt's logger, but a DEBUG root logger does, such as Lambda's own application log level set to DEBUG. Use that only briefly, and only where the logs are as protected as the Slack secrets.
+
 ## Outage Behaviour
 
 The requester calls Organizations, IAM Identity Center and the Identity Store on every request. To keep working through throttling or a short outage of those APIs, it caches three lists in the config bucket (`cache_enabled`, on by default): accounts, permission sets and Identity Store users. The user list cache only serves the CLI's caller lookup. Slack requests, and the grant step on either path, list Identity Store users uncached, so an Identity Store outage still fails them.
@@ -43,6 +78,7 @@ Other dependencies, and what an outage of each does:
 
 - **Config bucket, at cold start.** The requester and revoker read the approval rules when they start (or, with SnapStart, after each restore). If the read fails, the Lambda fails to start rather than run with no rules. Warm environments keep working.
 - **SSM or Slack, at requester cold start.** The requester reads both Slack secrets and calls Slack's `auth.test` before serving anything, so CLI requests fail too while Slack is unreachable for a cold start. The revoker and attribute-syncer read the bot token per invocation and carry on without Slack if it fails: access is still removed.
+- **DynamoDB.** Without the requester's table, Slack clicks and form submissions fail with a message to the user ([deferred Slack runs](#deferred-slack-runs)). The CLI does not use the table.
 - **Audit bucket.** Audit writes never block a grant's scheduling or a revocation; lost entries go to the Lambda's CloudWatch logs. See [audit.md](audit.md) and [accepted risks](accepted-risks.md#an-s3-outage-loses-audit-records-from-the-bucket).
 - **EventBridge Scheduler.** If the revocation schedule cannot be created, nothing is granted: the requester reports the request as failed in Slack and writes an `incomplete` audit entry. If the older schedules of the same access cannot be deleted after a grant, they stay and the thread says the extension may end at the earlier time.
 

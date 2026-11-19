@@ -60,8 +60,10 @@ Known weaknesses we chose not to fix, and why. Report anything not listed here a
   lazy listener (approve, deny) after a function error. Lambda still redelivers an async event
   after throttling or a Lambda system error, which can repeat its Slack posts or grant.
 - **Why accepted.** Lambda offers no setting that turns off those redeliveries.
-- **Mitigation.** Redelivery needs the function to be throttled or Lambda to fail internally.
-  Watch the function's `Throttles` metric.
+- **Mitigation.** A lazy listener's run deletes its stored item before it starts, so a
+  redelivered event finds nothing and does nothing
+  ([deferred Slack runs](architecture.md#deferred-slack-runs)). Watch the function's `Throttles`
+  metric.
 
 ### The 5.0.0 Upgrade Has Downtime
 

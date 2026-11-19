@@ -126,6 +126,12 @@ Revoker and lazy-listener retries:
       schedules also fire.
 - [ ] A forced lazy-listener failure (for example, a permission removed for the test) runs
       once, with no retry.
+- [ ] With `aws_sns_topic_subscription_email` set, a forced lazy-listener timeout (for example,
+      `lambda_timeout = 3` and an Approve) mails only the reference message from
+      [architecture.md](architecture.md#dead-letter-messages). With `dynamodb:DeleteItem` removed
+      from the requester's role, an Approve fails its deferred run and leaves its item in the
+      table. Neither the email nor the item contains the verification token, a `response_url` or
+      the request's `X-Slack-Signature` value.
 
 ## SnapStart
 

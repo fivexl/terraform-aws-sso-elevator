@@ -9,7 +9,7 @@ It is a REST API rather than an HTTP API because only REST APIs support WAF, res
 
 Each route is throttled separately with `api_gateway_throttling_burst_limit` and `api_gateway_throttling_rate_limit`.
 
-Each apply that changes the Lambda publishes a new version and moves `live` to it. Async invokes of `live` (Slack lazy listeners, such as approve and deny) are not retried after a function error. Lambda still redelivers them after throttling or a Lambda system error ([accepted risks](accepted-risks.md#async-retries-are-off-only-for-function-errors)).
+Each apply that changes the Lambda publishes a new version and moves `live` to it. Async invokes of `live` (Slack lazy listeners, such as approve and deny) are not retried after a function error. Lambda still redelivers them after throttling or a Lambda system error, and drops them after 4 minutes ([deferred Slack runs](architecture.md#deferred-slack-runs), [accepted risks](accepted-risks.md#async-retries-are-off-only-for-function-errors)).
 
 ## Access Logs
 
