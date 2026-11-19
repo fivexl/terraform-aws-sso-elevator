@@ -8,7 +8,7 @@
 - **EventBridge Scheduler** one-time schedules (group `schedule_group_name`). Each grant gets one that revokes it. Each pending request gets a reminder for approvers and an expiry that removes the Approve/Discard buttons after `request_expiration_hours`.
 - **EventBridge rules** that start the revoker on `schedule_expression` (revocation sweep, default nightly at 23:00 UTC) and `schedule_expression_for_check_on_inconsistency` (warning only, default every 2 hours).
 - **Config bucket** (`config_s3_bucket_name` output): the approval rules (`config/approval-config.json`, written by Terraform) and the requester's cache. Approval rules live here rather than in Lambda environment variables because those are capped at 4 KB in total, which large rule sets exceed.
-- **DynamoDB table** named after `requester_lambda_name`: short-lived requester state, such as [deferred Slack runs](#deferred-slack-runs).
+- **DynamoDB table** named after `requester_lambda_name`: requester state: [deferred Slack runs](#deferred-slack-runs) and the [click lock](#click-lock).
 - **Audit bucket** ([audit.md](audit.md)).
 - **SSM parameters** holding the Slack bot token and signing secret ([slack.md](slack.md)).
 
@@ -40,6 +40,18 @@ That second invocation carries no Slack secret:
 Items expire after an hour. Lambda drops an asynchronous event older than 4 minutes, which keeps it inside the signature window.
 
 If the item cannot be stored, or Lambda rejects the invoke with a 4xx, nothing runs. A button click gets an ephemeral "Could not process your click right now, please try again", and its buttons stay live. A shortcut or form gets a direct message, "Could not submit your access request right now, please try again"; the typed input is lost. If the invoke times out or Lambda answers with a 5xx, the item may still run, so it is kept and the user is told "Your click may not have gone through; if nothing happens within a minute, try again."
+
+### Click Lock
+
+Two clicks on the same request can run at once in different Lambda containers: two Approves, or an Approve and a Discard. A lock item per request message, `request#<channel id>#<message ts>`, lets only one of them decide. Only conditional writes change it, and it expires after 7 days.
+
+- Approve takes the lock after the approval rules permit the approver. Discard takes it before updating the request message.
+- The lock is `claimed` while the request message changes to Processing, `granting` once the grant starts, and `done` when the grant ends or the request shows Discarded.
+- A click that finds the lock held replies "this request was already decided by another click". A `granting` or `done` lock is never taken over. A `claimed` lock older than `lambda_timeout` plus a minute belongs to a run that died, and the next click takes it over.
+- A run that stops before the grant gives the lock back, so a failed Discard leaves the buttons usable. A run that dies after showing Processing leaves no buttons; the requester submits again.
+- If DynamoDB fails, the click gets the ephemeral "Could not process your click right now, please try again" and the request stays Pending.
+
+Identity Center's `ConflictException` remains the backstop for a grant that races outside the lock, such as during a deploy.
 
 ### Dead-Letter Messages
 

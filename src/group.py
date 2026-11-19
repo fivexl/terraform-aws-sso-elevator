@@ -10,6 +10,7 @@ from slack_sdk import WebClient
 from slack_sdk.web.slack_response import SlackResponse
 
 import access_control
+import click_lock
 import config
 import entities
 import s3
@@ -138,8 +139,19 @@ def handle_group_button_click(payload: slack_helpers.ButtonClickedPayload, clien
     card = slack_helpers.RequestCard.from_message(payload.message, slack_helpers.request_subject(request), requester.id)
 
     if payload.action == entities.ApproverAction.Discard:
+        lock = click_lock.claim(client, payload.channel_id, payload.thread_ts, approver.id)
+        if lock is None:
+            return None
+        try:
+            discarded = slack_helpers.discard_request(
+                client, payload.channel_id, payload.thread_ts, card, approver.id, requester.id, dm_requester
+            )
+            if discarded:
+                lock.finish()
+        finally:
+            lock.release()
         # Audited only once Slack shows Discarded, like revoker's Expired.
-        if slack_helpers.discard_request(client, payload.channel_id, payload.thread_ts, card, approver.id, requester.id, dm_requester):
+        if discarded:
             s3.log_operation_best_effort(
                 s3.AuditEntry(
                     group_id=request.group_id,
@@ -177,14 +189,18 @@ def handle_group_button_click(payload: slack_helpers.ButtonClickedPayload, clien
             thread_ts=payload.thread_ts,
         )
 
-    # Buttons go before the grant runs; see main.handle_button_click (#194 A2, #212).
-    if slack_helpers.decided_elsewhere(client, payload.channel_id, payload.thread_ts):
-        slack_helpers.post_thread_reply(client, payload.channel_id, payload.thread_ts, slack_helpers.already_decided_reply(approver.id))
+    # One click at a time; see main.handle_button_click (#194 A2, #212).
+    lock = click_lock.claim(client, payload.channel_id, payload.thread_ts, approver.id)
+    if lock is None:
         return None
     decided_by = slack_helpers.approved_by(approver.id)
-    slack_helpers.update_request_message(
-        client, payload.channel_id, payload.thread_ts, card, slack_helpers.RequestState.processing(decided_by)
-    )
+    try:
+        slack_helpers.update_request_message(
+            client, payload.channel_id, payload.thread_ts, card, slack_helpers.RequestState.processing(decided_by)
+        )
+        lock.start_granting()
+    finally:
+        lock.release()
 
     result, grant_error = None, None
     try:
@@ -202,6 +218,8 @@ def handle_group_button_click(payload: slack_helpers.ButtonClickedPayload, clien
     except Exception as e:  # noqa: BLE001
         grant_error = e
         logger.exception(f"execute_decision_on_group_request failed: {e}", extra={"decision": decision.dict()})
+    finally:
+        lock.finish()
 
     slack_helpers.report_grant_outcome(
         client,

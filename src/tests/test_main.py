@@ -16,6 +16,7 @@ from unittest.mock import MagicMock, call, patch
 import botocore.exceptions
 import pytest
 
+from .fake_dynamodb import FakeTable
 from .proof_helpers import SESSION_TOKEN, SIGNATURE, make_body, proof_query
 
 # STS identity per proof nonce: _cli_request_event registers it, the fixture's fake STS returns it.
@@ -61,6 +62,7 @@ def main_module():
     (req@example.com); the account/permission-set catalogs come from the fakes above."""
     sys.modules.pop("main", None)
     sys.modules.pop("group", None)
+    sys.modules.pop("click_lock", None)
     sys.modules.pop("cli_auth", None)
 
     with (
@@ -1701,20 +1703,112 @@ def test_handle_button_click_shows_an_unconfirmed_grant_on_the_card(main_module)
     assert "could not confirm whether access was granted: ConflictException" in _thread_replies(client)[0]
 
 
-def test_handle_button_click_stops_when_another_click_already_decided_the_request(main_module):
-    """#212: a click whose Processing would land on the winner's final state stops before painting it."""
-    sh = main_module.slack_helpers
+@pytest.fixture
+def lock_table(main_module):
+    table = FakeTable()
+    with patch.object(main_module.click_lock, "dynamodb", table):
+        yield table
+
+
+def _race(main_module, client, first: str, second: str, during: str):  # noqa: ANN001, ANN202
+    """Runs a second click, as another Lambda container would, while the first holds the request:
+    "claimed" fires it from the first click's first card update, "granting" from its grant."""
+    seconds = []
+
+    def _second_click() -> None:
+        if not seconds:
+            seconds.append(_click(main_module, _button_click_body(main_module, action=second), client))
+
+    if during == "claimed":
+        client.chat_update.side_effect = lambda **_: _second_click()
+    result = _click(
+        main_module, _button_click_body(main_module, action=first), client, execute=lambda **_: _second_click() or _granted(main_module)
+    )
+    return result, seconds[0]
+
+
+@pytest.mark.parametrize("during", ["claimed", "granting"])
+def test_handle_button_click_approve_racing_approve_grants_once(main_module, lock_table, during):
+    """#212: across two containers only one Approve grants; the other is told it lost."""
     client = _slack_client()
-    card = sh.RequestCard.for_request(_request(main_module, account_name="aft"))
-    _, processing = sh.build_request_message(card, sh.RequestState.processing(sh.approved_by("U_OTHER")))
-    client.conversations_history.return_value = {"messages": [{"ts": "12345.6789", "blocks": processing}]}
+
+    (_, first_execute, *_), (_, second_execute, *_) = _race(main_module, client, "approve", "approve", during)
+
+    first_execute.assert_called_once()
+    second_execute.assert_not_called()
+    assert _thread_replies(client)[0] == main_module.slack_helpers.already_decided_reply("U_APPROVER")
+    assert client.chat_update.call_args.kwargs["text"].startswith(":white_check_mark: *Approved")
+    assert [i["phase"]["S"] for i in lock_table.items.values()] == ["done"]
+
+
+@pytest.mark.usefixtures("lock_table")
+def test_handle_button_click_discard_while_approve_grants_is_refused(main_module):
+    client = _slack_client()
+
+    _race(main_module, client, "approve", "discard", "granting")
+
+    assert client.chat_update.call_args.kwargs["text"].startswith(":white_check_mark: *Approved")
+    assert not any(t.startswith(":wastebasket:") for t in _texts(client.chat_update))
+    assert main_module.slack_helpers.already_decided_reply("U_APPROVER") in _thread_replies(client)
+
+
+@pytest.mark.usefixtures("lock_table")
+def test_handle_button_click_approve_while_discard_runs_is_refused(main_module):
+    client = _slack_client()
+
+    _, (_, approve_execute, *_) = _race(main_module, client, "discard", "approve", "claimed")
+
+    approve_execute.assert_not_called()
+    assert _texts(client.chat_update) == [client.chat_update.call_args.kwargs["text"]]
+    assert client.chat_update.call_args.kwargs["text"].startswith(":wastebasket: *Discarded")
+    assert _thread_replies(client) == [main_module.slack_helpers.already_decided_reply("U_APPROVER")]
+
+
+@pytest.mark.usefixtures("lock_table")
+def test_handle_button_click_approve_queued_after_a_discard_is_refused(main_module):
+    """An Approve clicked before the buttons went away, run after the Discard finished."""
+    client = _slack_client()
+    _click(main_module, _button_click_body(main_module, action="discard"), client)
+
+    _, mock_execute, *_ = _click(main_module, _button_click_body(main_module), client)
+
+    mock_execute.assert_not_called()
+    assert client.chat_update.call_count == 1  # Discarded only
+    assert _thread_replies(client) == [main_module.slack_helpers.already_decided_reply("U_APPROVER")]
+
+
+def test_handle_button_click_discard_that_fails_to_show_releases_the_request(main_module, lock_table):
+    """The buttons are still live, so the next click must get the request."""
+    client = _slack_client()
+    client.chat_update.side_effect = [RuntimeError("Slack is briefly unavailable"), None, None]
+    _click(main_module, _button_click_body(main_module, action="discard"), client)
+    assert lock_table.items == {}
+
+    _, mock_execute, *_ = _click(main_module, _button_click_body(main_module), client)
+
+    mock_execute.assert_called_once()
+
+
+def test_handle_button_click_failing_before_the_grant_releases_the_request(main_module, lock_table):
+    client = _slack_client()
+    with (
+        patch.object(main_module.slack_helpers, "update_request_message", side_effect=RuntimeError("boom")),
+        pytest.raises(RuntimeError),
+    ):
+        _click(main_module, _button_click_body(main_module), client)
+    assert lock_table.items == {}
+
+
+def test_handle_button_click_without_dynamodb_asks_to_retry_and_grants_nothing(main_module, lock_table):
+    client = _slack_client()
+    lock_table.put_error = botocore.exceptions.EndpointConnectionError(endpoint_url="https://dynamodb")
 
     result, mock_execute, *_ = _click(main_module, _button_click_body(main_module), client)
 
     assert result is None
     mock_execute.assert_not_called()
-    client.chat_update.assert_not_called()
-    assert _thread_replies(client) == [sh.already_decided_reply("U_APPROVER")]
+    client.chat_update.assert_not_called()  # still Pending, buttons live
+    client.chat_postEphemeral.assert_called_once_with(channel="C123", user="U_APPROVER", text=main_module.lazy_runner.CLICK_FAILED)
 
 
 @pytest.mark.parametrize(

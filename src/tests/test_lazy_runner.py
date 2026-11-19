@@ -18,6 +18,8 @@ from slack_sdk import WebClient
 
 import lazy_runner
 
+from .fake_dynamodb import FakeTable
+
 SIGNING_SECRET = "signing-secret-sentinel"
 TOKEN = "verification-token-sentinel"
 RESPONSE_URL = "https://hooks.slack.test/actions/response-url-sentinel"
@@ -99,26 +101,6 @@ def _slack_event(payload: dict, *, timestamp: int, secret: str = SIGNING_SECRET,
     }
 
 
-class FakeTable:
-    """DynamoDB's low-level put_item and delete_item, including the conditional delete."""
-
-    def __init__(self) -> None:
-        self.items: dict[str, dict] = {}
-        self.put_error = None
-
-    def put_item(self, TableName, Item):  # noqa: N803, ARG002, ANN001, ANN201
-        if self.put_error:
-            raise self.put_error
-        self.items[Item["pk"]["S"]] = Item
-
-    def delete_item(self, TableName, Key, ConditionExpression=None, ExpressionAttributeValues=None, ReturnValues=None):  # noqa: N803, ARG002, ANN001, ANN201
-        item = self.items.get(Key["pk"]["S"])
-        if ConditionExpression and (item is None or item["kind"] != ExpressionAttributeValues[":lazy"]):
-            raise botocore.exceptions.ClientError({"Error": {"Code": "ConditionalCheckFailedException"}}, "DeleteItem")
-        self.items.pop(Key["pk"]["S"], None)
-        return {"Attributes": item} if ReturnValues == "ALL_OLD" and item else {}
-
-
 @pytest.fixture
 def env(monkeypatch):
     """main imported with a real Bolt app, every listener's own code swapped for a recorder."""
@@ -134,7 +116,7 @@ def env(monkeypatch):
         patch("slack_sdk.WebClient.auth_test", autospec=True, return_value=MagicMock(data=AUTH_TEST)),
         patch.object(lazy_runner, "WebClient") as slack,
     ):
-        for name in ("main", "group", "cli_auth"):
+        for name in ("main", "group", "click_lock", "cli_auth"):
             sys.modules.pop(name, None)
         mock_session.return_value.client.return_value = aws_client
         mock_default_session.return_value.client.return_value = aws_client

@@ -11,6 +11,8 @@ from botocore.exceptions import ClientError
 import access_control
 import entities
 
+from .fake_dynamodb import FakeTable
+
 REQUESTER = entities.slack.User(id="U_REQ", email="requester@example.com", real_name="Requester")
 APPROVER_1 = entities.slack.User(id="U_APP1", email="approver1@example.com", real_name="Approver One")
 APPROVER_2 = entities.slack.User(id="U_APP2", email="approver2@example.com", real_name="Approver Two")
@@ -36,6 +38,7 @@ def slack_client():
 @pytest.fixture
 def group_module():
     sys.modules.pop("group", None)
+    sys.modules.pop("click_lock", None)
     with (
         patch.dict("sys.modules", {}),
         patch("boto3._get_default_session") as mock_session,
@@ -307,19 +310,88 @@ def test_group_button_click_shows_an_unconfirmed_grant_on_the_card(group_module,
     assert "could not confirm whether access was granted: ConflictException" in _thread_replies(slack_client)[0]
 
 
-def test_group_button_click_stops_when_another_click_already_decided_the_request(group_module, slack_client):
-    """#212: a click whose Processing would land on the winner's final state stops before painting it."""
-    sh = group_module.slack_helpers
-    payload = _payload(group_module)
-    card = sh.RequestCard.for_request(payload.request)
-    _, discarded = sh.build_request_message(card, sh.RequestState.discarded(APPROVER_2.id))
-    slack_client.conversations_history.return_value = {"messages": [{"ts": payload.thread_ts, "blocks": discarded}]}
+@pytest.fixture
+def lock_table(group_module):
+    table = FakeTable()
+    with patch.object(group_module.click_lock, "dynamodb", table):
+        yield table
 
-    mock_exec = _click(group_module, slack_client, payload)
+
+def _race(group_module, client, first, second, during):  # noqa: ANN001, ANN202
+    """Runs a second click, as another Lambda container would, while the first holds the request:
+    "claimed" fires it from the first click's first card update, "granting" from its grant."""
+    seconds = []
+
+    def _second_click() -> None:
+        if not seconds:
+            seconds.append(_click(group_module, client, _payload(group_module, second)))
+
+    if during == "claimed":
+        client.chat_update.side_effect = lambda **_: _second_click()
+    first_exec = _click(group_module, client, _payload(group_module, first), execute=lambda **_: _second_click() or _granted())
+    return first_exec, seconds[0]
+
+
+APPROVE, DISCARD = entities.ApproverAction.Approve, entities.ApproverAction.Discard
+
+
+@pytest.mark.parametrize("during", ["claimed", "granting"])
+def test_group_approve_racing_approve_grants_once(group_module, slack_client, lock_table, during):
+    first_exec, second_exec = _race(group_module, slack_client, APPROVE, APPROVE, during)
+
+    first_exec.assert_called_once()
+    second_exec.assert_not_called()
+    assert _thread_replies(slack_client)[0] == group_module.slack_helpers.already_decided_reply(APPROVER_1.id)
+    assert slack_client.chat_update.call_args.kwargs["text"].startswith(":white_check_mark: *Approved")
+    assert [i["phase"]["S"] for i in lock_table.items.values()] == ["done"]
+
+
+@pytest.mark.usefixtures("lock_table")
+def test_group_discard_while_approve_grants_is_refused(group_module, slack_client):
+    _race(group_module, slack_client, APPROVE, DISCARD, "granting")
+
+    assert slack_client.chat_update.call_args.kwargs["text"].startswith(":white_check_mark: *Approved")
+    assert not any((c.kwargs.get("text") or "").startswith(":wastebasket:") for c in slack_client.chat_update.call_args_list)
+
+
+@pytest.mark.usefixtures("lock_table")
+def test_group_approve_while_discard_runs_is_refused(group_module, slack_client):
+    _, approve_exec = _race(group_module, slack_client, DISCARD, APPROVE, "claimed")
+
+    approve_exec.assert_not_called()
+    assert slack_client.chat_update.call_count == 1
+    assert slack_client.chat_update.call_args.kwargs["text"].startswith(":wastebasket: *Discarded")
+    assert _thread_replies(slack_client) == [group_module.slack_helpers.already_decided_reply(APPROVER_1.id)]
+
+
+@pytest.mark.usefixtures("lock_table")
+def test_group_approve_queued_after_a_discard_is_refused(group_module, slack_client):
+    _click(group_module, slack_client, _payload(group_module, DISCARD))
+
+    mock_exec = _click(group_module, slack_client, _payload(group_module))
+
+    mock_exec.assert_not_called()
+    assert slack_client.chat_update.call_count == 1
+
+
+def test_group_discard_that_fails_to_show_releases_the_request(group_module, slack_client, lock_table):
+    slack_client.chat_update.side_effect = [RuntimeError("Slack is briefly unavailable"), None, None]
+    _click(group_module, slack_client, _payload(group_module, DISCARD))
+    assert lock_table.items == {}
+
+    _click(group_module, slack_client, _payload(group_module)).assert_called_once()
+
+
+def test_group_button_click_without_dynamodb_asks_to_retry_and_grants_nothing(group_module, slack_client, lock_table):
+    lock_table.put_error = ClientError({"Error": {"Code": "InternalServerError"}}, "PutItem")
+
+    mock_exec = _click(group_module, slack_client, _payload(group_module))
 
     mock_exec.assert_not_called()
     slack_client.chat_update.assert_not_called()
-    assert _thread_replies(slack_client) == [sh.already_decided_reply(APPROVER_1.id)]
+    slack_client.chat_postEphemeral.assert_called_once_with(
+        channel="C_CHAN", user=APPROVER_1.id, text=group_module.click_lock.lazy_runner.CLICK_FAILED
+    )
 
 
 @pytest.mark.parametrize(
