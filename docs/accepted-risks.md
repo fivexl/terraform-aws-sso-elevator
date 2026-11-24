@@ -96,6 +96,14 @@ Known weaknesses we chose not to fix, and why. Report anything not listed here a
   then the record. A grant whose audit write failed shows a warning in its Slack thread and, when
   S3 accepts it, an `incomplete` entry.
 
+### An Extension Requested Near Expiry Can End Access Early
+
+- **What.** A new grant of access the user already holds replaces the earlier revoke only once
+  IAM Identity Center confirms it. If the earlier revoke fires while the new grant is still being
+  created, it removes the access. The new request still shows Granted until its own end time.
+- **Why accepted.** The failure is toward less access, never more.
+- **Mitigation.** The earlier request shows Ended in Slack. The user requests again.
+
 ## Closed
 
 ### Direct Lambda Invoke Could Forge a CLI Identity (Fixed in 5.0.0)

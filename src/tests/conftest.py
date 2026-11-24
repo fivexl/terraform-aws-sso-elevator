@@ -62,6 +62,16 @@ def pytest_sessionstart(session):  # noqa: ANN201, ARG001, ANN001
     boto3.setup_default_session(region_name="us-east-1")
 
 
+@pytest.fixture(autouse=True)
+def _reset_deadline():  # noqa: ANN202
+    """sso._deadline is module state that start_deadline sets; without a reset one test's budget leaks into the next."""
+    import sso
+
+    sso._deadline = 0.0  # noqa: SLF001
+    yield
+    sso._deadline = 0.0  # noqa: SLF001
+
+
 @pytest.fixture
 def mock_s3_approval_config():
     """Returns a mock S3 client that returns approval configuration."""

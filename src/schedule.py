@@ -125,36 +125,49 @@ def _schedule_expiry(full_schedule: scheduler_type_defs.GetScheduleOutputTypeDef
 
 def replace_older_revokes(
     client: EventBridgeSchedulerClient, revoke_event: RevokeEvent | GroupRevokeEvent, ends_at: datetime
-) -> list[RevokeEvent | GroupRevokeEvent]:
-    """After a confirmed grant: deletes the other revokes of the same access that fire at or before ends_at,
-    and returns their events. The name breaks ties, so of two racing grants exactly one schedule survives."""
+) -> tuple[list[RevokeEvent | GroupRevokeEvent], list[Exception]]:
+    """After a confirmed grant: deletes the other revokes of the same access that fire at or before ends_at.
+    Returns the events it deleted and the errors of those it could not. The name breaks ties (see
+    revoke_schedule_name), so the later of two grants wins and exactly one schedule survives."""
     replaced: list[RevokeEvent | GroupRevokeEvent] = []
+    failures: list[Exception] = []
     for full_schedule in get_schedules(client):
         scheduled = _parse_revoke_schedule(full_schedule)
         expiry = _schedule_expiry(full_schedule)
         if scheduled is None or expiry is None:
             continue
         event = scheduled.revoke_event
-        if event.schedule_name == revoke_event.schedule_name or not sso.same_access(revoke_target(event), revoke_target(revoke_event)):
+        same_access = sso.access_key(revoke_target(event)) == sso.access_key(revoke_target(revoke_event))
+        if event.schedule_name == revoke_event.schedule_name or not same_access:
             continue
         if (expiry, event.schedule_name) <= (ends_at, revoke_event.schedule_name):
             logger.info("Replacing an earlier revoke of the same access", extra={"schedule_name": event.schedule_name})
-            delete_schedule(client, event.schedule_name)
+            try:
+                delete_schedule(client, event.schedule_name)
+            except Exception as e:
+                logger.exception(f"Failed to delete an earlier revoke of the same access: {e}")
+                failures.append(e)
+                continue
             replaced.append(event)
-    return replaced
+    return replaced, failures
+
+
+def _at_expression(when: datetime) -> str:
+    """A one-time schedule expression, in UTC (the default when no timezone is set), to the second."""
+    return f"at({when.astimezone(timezone.utc).replace(tzinfo=None, microsecond=0).isoformat()})"
 
 
 def event_bridge_schedule_after(td: timedelta) -> str:
-    now = datetime.now(timezone.utc)
-    return f"at({(now + td).replace(microsecond=0).isoformat().replace('+00:00', '')})"
+    return _at_expression(datetime.now(timezone.utc) + td)
 
 
 SCHEDULE_NAME_MAX_LENGTH = 64  # EventBridge Scheduler's limit
 
 
 def revoke_schedule_name() -> str:
-    """Unique per grant, so two grants scheduled in the same second don't collide (#212)."""
-    suffix = datetime.now(timezone.utc).strftime("%Y-%m-%d-%H-%M-%S") + "-" + secrets.token_hex(4)
+    """Unique per grant, so two grants scheduled in the same second don't collide (#212). The microseconds
+    sort the names by creation, so of two grants ending in the same second the later one keeps its revoke."""
+    suffix = datetime.now(timezone.utc).strftime("%Y-%m-%d-%H-%M-%S-%f") + "-" + secrets.token_hex(4)
     return cfg.revoker_function_name[: SCHEDULE_NAME_MAX_LENGTH - len(suffix)] + suffix
 
 
@@ -172,7 +185,7 @@ def create_revoke_schedule(client: EventBridgeSchedulerClient, revoke_event: Rev
         FlexibleTimeWindow={"Mode": "OFF"},
         Name=revoke_event.schedule_name,
         GroupName=cfg.schedule_group_name,
-        ScheduleExpression=f"at({ends_at.astimezone(timezone.utc).replace(tzinfo=None).isoformat()})",
+        ScheduleExpression=_at_expression(ends_at),
         State="ENABLED",
         Target=scheduler_type_defs.TargetTypeDef(
             Arn=cfg.revoker_function_arn,

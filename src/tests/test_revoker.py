@@ -287,7 +287,8 @@ APPROVED_MESSAGE = {
 
 def _revoke_account(revoker, slack_client, revoke_event, post_update_to_slack=True, audit_error=None, exists=True):  # noqa: ANN001, ANN202, PLR0913
     with (
-        patch.object(revoker.sso, "account_assignment_exists", return_value=exists),
+        # A list gives each existence check its own answer.
+        patch.object(revoker.sso, "account_assignment_exists", side_effect=exists if isinstance(exists, list) else lambda *_: exists),
         patch.object(revoker.sso, "account_assignment_creation_in_flight", return_value=False),
         patch.object(revoker.sso, "delete_account_assignment_and_wait_for_result", return_value=MagicMock(request_id="r")) as mock_delete,
         patch.object(revoker.sso, "describe_permission_set", return_value=MagicMock()) as mock_ps,
@@ -699,9 +700,20 @@ def _request_message(state_word: str) -> dict:
     state = {
         "Approved": slack_helpers.RequestState.approved("Approved by <@U_APP>", slack_helpers.datetime.datetime.now(), auto=False),
         "Failed": slack_helpers.RequestState.failed_with("Granting access failed"),
+        "Unconfirmed": slack_helpers.RequestState.unconfirmed("Approved by <@U_APP>", slack_helpers.datetime.datetime.now()),
     }[state_word]
     _, blocks = slack_helpers.build_request_message(card, state)
     return {"ts": "100.1", "blocks": blocks}
+
+
+def test_revoke_rechecks_for_a_creation_that_finished_between_the_two_checks(revoker):
+    """Not found, then nothing in flight: the creation may have just finished, so the access is looked up again."""
+    slack_client = MagicMock()
+    slack_client.conversations_history.return_value = {"messages": [APPROVED_MESSAGE]}
+    mocks = _revoke_account(revoker, slack_client, _revoke_event(), post_update_to_slack=False, exists=[False, True])
+
+    mocks.delete.assert_called_once()
+    assert slack_client.chat_update.call_args.kwargs["text"].startswith(":lock: *Ended")
 
 
 def test_revoke_waits_for_a_creation_still_in_flight(revoker):
@@ -728,7 +740,7 @@ def test_revoke_waits_for_a_creation_still_in_flight(revoker):
     slack_client.chat_update.assert_not_called()
 
 
-@pytest.mark.parametrize(("state_word", "ends"), [("Approved", True), ("Failed", False)])
+@pytest.mark.parametrize(("state_word", "ends"), [("Approved", True), ("Failed", False), ("Unconfirmed", False)])
 def test_revoke_of_absent_access_audits_it_and_ends_only_an_approved_request(revoker, state_word, ends):
     slack_client = MagicMock()
     slack_client.conversations_history.return_value = {"messages": [_request_message(state_word)]}
@@ -750,7 +762,7 @@ def test_revoke_of_absent_access_audits_it_and_ends_only_an_approved_request(rev
 
 
 def test_group_revoke_of_absent_membership_audits_it_and_deletes_its_schedule(revoker):
-    """Old events carry a membership_id; it is ignored and the membership resolved now."""
+    """The membership is resolved at revoke time; a failed request keeps its state and gets a thread reply."""
     slack_client = MagicMock()
     slack_client.conversations_history.return_value = {"messages": [_request_message("Failed")]}
     with (

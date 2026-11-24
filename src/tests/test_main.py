@@ -905,8 +905,84 @@ def test_handle_cli_access_request_reports_a_grant_still_provisioning_as_approve
     }
 
 
-def test_lambda_handler_gives_the_cli_route_25_seconds_and_slack_the_timeout_less_a_margin(main_module):
+@pytest.mark.parametrize(
+    ("result", "message"),
+    [
+        (None, "Request received and posted for approval in Slack."),
+        ({}, "Access granted until 2026-11-19 13:00 UTC."),
+        (
+            {"unconfirmed": "read timeout"},
+            (
+                "Access request approved, but SSO Elevator could not confirm the grant; see the request's Slack thread. "
+                "Any access it gave will be revoked at 2026-11-19 13:00 UTC."
+            ),
+        ),
+    ],
+    ids=["sent to approvers", "granted", "unconfirmed"],
+)
+def test_handle_cli_access_request_says_how_the_request_ended(main_module, result, message):
+    event = _cli_request_event(
+        body={"account": "111111111111", "permission_set": "FullOrgAdmin", "reason": "debugging", "duration": "60"},
+        user_arn="arn:aws:sts::111111111111:assumed-role/AWSReservedSSO_FullOrgAdmin_x/req@example.com",
+    )
+    decision = SimpleNamespace(reason=main_module.access_control.DecisionReason.SelfApproval)
+    ends_at = main_module.access_control.datetime.datetime(2026, 11, 19, 13, 0, tzinfo=main_module.access_control.datetime.timezone.utc)
+    grant = None if result is None else main_module.access_control.GrantResult(ends_at=ends_at, **result)
+    with (
+        patch.object(main_module.slack_helpers, "get_user_by_email", return_value=MagicMock(id="U_REQ", email="req@example.com")),
+        patch.object(main_module, "process_access_request", return_value=(decision, True, grant)),
+    ):
+        response = main_module.handle_cli_access_request(event)
+
+    assert response["statusCode"] == 200
+    assert json.loads(response["body"]) == {"ok": True, "message": message}
+
+
+@pytest.fixture
+def route_clients(main_module, monkeypatch):  # noqa: ANN001, ANN201
+    """lambda_handler rebinds module-level clients; monkeypatch restores them after the test."""
+    for name in ("sso_client", "identitystore_client", "sso_create_client", "identitystore_create_client"):
+        monkeypatch.setattr(main_module.access_control, name, getattr(main_module.access_control, name))
+    for name in ("sso_client", "identity_store_client"):
+        monkeypatch.setattr(main_module, name, getattr(main_module, name))
+    monkeypatch.setattr(main_module.app.client, "timeout", 30)
+    return main_module
+
+
+def test_lambda_handler_gives_the_cli_route_short_client_timeouts_and_slack_the_patient_ones(route_clients):
+    main_module = route_clients
+    seen = {}
+
+    def record(route: str) -> None:
+        seen[route] = (main_module.sso_client, main_module.access_control.sso_create_client, main_module.app.client.timeout)
+
+    with (
+        patch.object(main_module, "handle_cli_access_request", side_effect=lambda _: record("cli")),
+        patch.object(main_module, "SlackRequestHandler") as mock_handler_cls,
+    ):
+        mock_handler_cls.return_value.handle.side_effect = lambda *_: record("slack")
+        main_module.lambda_handler({"httpMethod": "POST", "resource": main_module.CLI_ACCESS_REQUEST_PATH}, MagicMock())
+        main_module.lambda_handler({"httpMethod": "POST", "resource": "/access-requester"}, MagicMock())
+
+    access_control = main_module.access_control
+    assert seen["cli"] == (main_module.CLI_ROUTE_CLIENTS[0], access_control.CLI_ROUTE_CLIENTS[2], main_module.CLI_SLACK_TIMEOUT_SECONDS)
+    assert seen["slack"] == (main_module.SLACK_ROUTE_CLIENTS[0], access_control.SLACK_ROUTE_CLIENTS[2], 30)
+
+
+def test_cli_and_scheduler_boto_configs_are_bounded():
+    """A retried CreateSchedule after a lost response would fail as "already exists" and show a false Failed."""
+    import config
+
+    cli = config.CLI_IDENTITY_CENTER_BOTO_CONFIG
+    assert (cli.read_timeout, cli.retries["total_max_attempts"]) == (5, 1)
+    read, create = config.SCHEDULER_BOTO_CONFIG, config.SCHEDULER_CREATE_BOTO_CONFIG
+    assert (read.connect_timeout, read.read_timeout, create.connect_timeout, create.read_timeout) == (2, 5, 2, 5)
+    assert create.retries["total_max_attempts"] == 1
+
+
+def test_lambda_handler_gives_the_cli_route_20_seconds_and_slack_the_timeout_less_a_margin(route_clients):
     """The budget follows the invocation route, not the request's source field."""
+    main_module = route_clients
     context = MagicMock(get_remaining_time_in_millis=lambda: 600_000)
     seen = {}
     cli_event = {"httpMethod": "POST", "resource": main_module.CLI_ACCESS_REQUEST_PATH}
@@ -920,7 +996,7 @@ def test_lambda_handler_gives_the_cli_route_25_seconds_and_slack_the_timeout_les
         main_module.lambda_handler(cli_event, context)
         main_module.lambda_handler({"httpMethod": "POST", "resource": "/access-requester"}, context)
 
-    assert 24 < seen["cli"] <= main_module.CLI_RESPONSE_BUDGET_SECONDS
+    assert 19 < seen["cli"] <= main_module.CLI_RESPONSE_BUDGET_SECONDS == 20  # noqa: PLR2004
     assert 539 < seen["slack"] <= 540  # noqa: PLR2004
 
 

@@ -4,7 +4,7 @@ import datetime
 from datetime import timezone
 import time
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Callable, Dict, Generator, Optional, TypeVar
+from typing import TYPE_CHECKING, Any, Callable, Dict, Generator, Optional, TypeAlias, TypeVar
 
 import botocore.exceptions
 
@@ -93,15 +93,11 @@ class GroupAssignment:
     identity_store_id: str
 
 
-Access = "UserAccountAssignment | GroupAssignment | AccountAssignment"
-
-
-def same_access(a: Access, b: Access) -> bool:
-    """Whether a and b grant the same access: group + user, or account + permission set + user."""
-    return access_key(a) == access_key(b)
+Access: TypeAlias = "UserAccountAssignment | GroupAssignment | AccountAssignment"
 
 
 def access_key(a: Access) -> tuple:
+    """Equal for the same access: group + user, or account + permission set + user."""
     if isinstance(a, GroupAssignment):
         return ("group", a.group_id, a.user_principal_id)
     user = a.principal_id if isinstance(a, AccountAssignment) else a.user_principal_id
@@ -115,8 +111,8 @@ DEADLINE_MARGIN_SECONDS = 60
 
 
 def start_deadline(context: Any, budget_seconds: float | None = None) -> None:  # noqa: ANN401
-    """Waits for Identity Center end DEADLINE_MARGIN_SECONDS before the Lambda timeout, leaving
-    time to report the outcome, or after budget_seconds if that is sooner."""
+    """Waits for Identity Center end DEADLINE_MARGIN_SECONDS before the Lambda timeout, or budget_seconds
+    from now if that is sooner. Without a context (tests, scripts) nothing waits."""
     global _deadline  # noqa: PLW0603
     remaining = float(context.get_remaining_time_in_millis()) / 1000 if context else DEADLINE_MARGIN_SECONDS
     seconds = remaining - DEADLINE_MARGIN_SECONDS
@@ -175,8 +171,9 @@ def describe_account_assignment_deletion_status(
 def retry_while(
     fn: Callable[[], T],
     condition: Callable[[T], bool],
+    *,
+    timeout_seconds: float,
     retry_period_seconds: int = 1,
-    timeout_seconds: float = 20,
 ) -> T:
     start = datetime.datetime.now(timezone.utc)
     while True:
@@ -199,7 +196,8 @@ def grant_account_assignment(
         if is_refusal(e):
             raise GrantRejected(str(e)) from e
         raise
-    if AccountAssignmentStatus.is_in_progress(result):
+    # No time left (the CLI's budget is spent): one more describe call would only delay the answer.
+    if AccountAssignmentStatus.is_in_progress(result) and seconds_left() > 0:
         request_id = result.request_id
         result = retry_while(
             lambda: describe_account_assignment_creation_status(client, assignment, request_id),
@@ -217,6 +215,8 @@ def grant_account_assignment(
 def delete_account_assignment_and_wait_for_result(client: SSOAdminClient, assignment: UserAccountAssignment) -> AccountAssignmentStatus:
     """Raises unless the deletion finished by seconds_left(), so the revoker's async retries run it again."""
     result = delete_account_assignment(client, assignment)
+    # Logged before any wait can raise: a retry that finds the access gone can be traced to this deletion.
+    logger.info("Account assignment deletion requested", extra={"request_id": result.request_id})
     if AccountAssignmentStatus.is_in_progress(result):
         request_id = result.request_id
         result = retry_while(
@@ -235,21 +235,22 @@ def delete_account_assignment_and_wait_for_result(client: SSOAdminClient, assign
 
 def account_assignment_exists(client: SSOAdminClient, assignment: UserAccountAssignment) -> bool:
     found = list_user_account_assignments(client, assignment.instance_arn, [assignment.account_id], [assignment.permission_set_arn])
-    return any(same_access(a, assignment) for a in found)
+    return any(access_key(a) == access_key(assignment) for a in found)
 
 
 def account_assignment_creation_in_flight(client: SSOAdminClient, assignment: UserAccountAssignment) -> bool:
-    """Whether Identity Center is still creating this assignment, e.g. for a grant that hit its deadline."""
+    """Whether Identity Center is still creating this assignment, e.g. for a grant that hit its deadline.
+    Reads fields with .get(): an operation missing one cannot be this assignment's."""
+    wanted = ("IN_PROGRESS", assignment.account_id, assignment.permission_set_arn, assignment.user_principal_id)
     paginator = client.get_paginator("list_account_assignment_creation_status")
     for page in paginator.paginate(InstanceArn=assignment.instance_arn, Filter={"Status": "IN_PROGRESS"}):
-        for operation in page["AccountAssignmentsCreationStatus"]:
-            status = describe_account_assignment_creation_status(client, assignment, operation["RequestId"])  # type: ignore
-            target = (status.target_id, status.permission_set_arn, status.principal_id)
-            if AccountAssignmentStatus.is_in_progress(status) and target == (
-                assignment.account_id,
-                assignment.permission_set_arn,
-                assignment.user_principal_id,
-            ):
+        for operation in page.get("AccountAssignmentsCreationStatus", []):
+            if not (request_id := operation.get("RequestId")):
+                continue
+            status = client.describe_account_assignment_creation_status(
+                InstanceArn=assignment.instance_arn, AccountAssignmentCreationRequestId=request_id
+            ).get("AccountAssignmentCreationStatus", {})
+            if (status.get("Status"), status.get("TargetId"), status.get("PermissionSetArn"), status.get("PrincipalId")) == wanted:
                 return True
     return False
 
@@ -797,7 +798,6 @@ def list_group_memberships(
                 user_principal_id=membership["MemberId"]["UserId"],  # type: ignore # noqa: PGH003
                 group_id=membership["GroupId"],  # type: ignore # noqa: PGH003
                 identity_store_id=membership["IdentityStoreId"],  # type: ignore # noqa: PGH003
-                membership_id=membership["MembershipId"],  # type: ignore # noqa: PGH003
             )
             for membership in memberships
         )

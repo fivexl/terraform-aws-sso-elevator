@@ -1180,7 +1180,7 @@ def test_execute_decision_grants_against_verified_user_id_for_cli_requests_witho
         patch.object(access_control.sso, "get_user_principal_id_by_email") as mock_resolve_by_email,
         patch.object(access_control.sso, "grant_account_assignment", return_value=GRANTED) as mock_create_assignment,
         patch.object(access_control.schedule, "create_revoke_schedule") as mock_schedule,
-        patch.object(access_control.schedule, "replace_older_revokes", return_value=[]),
+        patch.object(access_control.schedule, "replace_older_revokes", return_value=([], [])),
         patch.object(access_control.s3, "log_operation") as mock_log_operation,
     ):
         result = execute_decision(
@@ -1232,7 +1232,7 @@ def test_execute_decision_still_resolves_by_email_for_slack_requests(execute_dec
         patch.object(access_control.sso, "get_user_principal_id_by_email", return_value=(resolved_user_id, False)) as mock_resolve_by_email,
         patch.object(access_control.sso, "grant_account_assignment", return_value=GRANTED) as mock_create_assignment,
         patch.object(access_control.schedule, "create_revoke_schedule"),
-        patch.object(access_control.schedule, "replace_older_revokes", return_value=[]),
+        patch.object(access_control.schedule, "replace_older_revokes", return_value=([], [])),
         patch.object(access_control.s3, "log_operation"),
     ):
         result = execute_decision(decision=decision, **execute_decision_info)
@@ -1484,7 +1484,7 @@ def group_grant_mocks():
 def _schedule_and_audit_mocks(stack: ExitStack) -> dict:
     return {
         "create_revoke_schedule": stack.enter_context(patch.object(access_control.schedule, "create_revoke_schedule")),
-        "replace_older_revokes": stack.enter_context(patch.object(access_control.schedule, "replace_older_revokes", return_value=[])),
+        "replace_older_revokes": stack.enter_context(patch.object(access_control.schedule, "replace_older_revokes", return_value=([], []))),
         "delete_schedule": stack.enter_context(patch.object(access_control.schedule, "delete_schedule")),
         "log_operation": stack.enter_context(patch.object(access_control.s3, "log_operation")),
     }
@@ -1511,7 +1511,7 @@ def _new_schedule_name(grant_path) -> str:
 
 def test_a_confirmed_grant_schedules_first_then_replaces_older_revokes(grant_path):
     old_event = object()
-    grant_path.replace_older_revokes.return_value = [old_event]
+    grant_path.replace_older_revokes.return_value = ([old_event], [])
     calls = MagicMock()
     for name in ("create_revoke_schedule", "grant", "log_operation", "replace_older_revokes"):
         calls.attach_mock(getattr(grant_path, name), name)
@@ -1519,7 +1519,8 @@ def test_a_confirmed_grant_schedules_first_then_replaces_older_revokes(grant_pat
     result = grant_path.run()
 
     assert [c[0] for c in calls.mock_calls] == ["create_revoke_schedule", "grant", "log_operation", "replace_older_revokes"]
-    revoke_event, ends_at = grant_path.create_revoke_schedule.call_args.args[1:]
+    client, revoke_event, ends_at = grant_path.create_revoke_schedule.call_args.args
+    assert client is access_control.schedule_create_client  # one attempt: a retry would fail as "already exists"
     assert (revoke_event.channel_id, revoke_event.message_ts) == ("C123", "123.456")
     assert grant_path.replace_older_revokes.call_args.args[1:] == (revoke_event, ends_at)
     assert result == access_control.GrantResult(ends_at=ends_at, replaced=[old_event])
@@ -1596,11 +1597,23 @@ def test_failing_to_delete_older_revokes_keeps_the_grant_and_warns(grant_path):
     ]
 
 
+def test_a_partly_failed_replacement_marks_the_deleted_revokes_and_warns_about_the_rest(grant_path):
+    old_event = object()
+    grant_path.replace_older_revokes.return_value = ([old_event], [RuntimeError("scheduler down")])
+
+    result = grant_path.run()
+
+    assert result.replaced == [old_event]
+    assert result.warnings == [
+        "an earlier revoke of this access could not be removed, so access may end at that earlier time: scheduler down"
+    ]
+
+
 @pytest.mark.parametrize("incomplete_write_fails", [False, True])
 def test_a_grant_audit_failure_still_replaces_older_revokes(grant_path, incomplete_write_fails):
     """#238: an S3 failure costs the audit record, never the expiry; the grant stays (fail-open)."""
     old_event = object()
-    grant_path.replace_older_revokes.return_value = [old_event]
+    grant_path.replace_older_revokes.return_value = ([old_event], [])
     grant_path.log_operation.side_effect = [RuntimeError("s3 down on grant"), RuntimeError("s3 down") if incomplete_write_fails else None]
 
     result = grant_path.run()
@@ -1669,6 +1682,7 @@ def identity_center(monkeypatch):
     for name in ("identitystore_client", "identitystore_create_client"):
         monkeypatch.setattr(access_control, name, clients.identitystore)
     monkeypatch.setattr(access_control, "schedule_client", clients.scheduler)
+    monkeypatch.setattr(access_control, "schedule_create_client", clients.scheduler)
     instance = SimpleNamespace(arn="arn:aws:sso:::instance/ssoins-1", identity_store_id="d-1234")
     monkeypatch.setattr(access_control.sso, "describe_sso_instance", lambda *_: instance)
     permission_set = SimpleNamespace(arn="arn:aws:sso:::permissionSet/ssoins-1/ps-1", name="ps")
@@ -1692,7 +1706,7 @@ def _grant(kind: str, execute_decision_info: dict):  # noqa: ANN202
 
 
 def _earlier_revoke(identity_center, kind: str, execute_decision_info: dict) -> str:
-    """Seeds the revoke of an earlier grant of the same access, ending an hour before the new one."""
+    """Seeds the revoke of an earlier grant of the same access, ending now, well before the new one."""
     with patch.object(
         access_control.schedule, "revoke_ends_at", return_value=access_control.schedule.revoke_ends_at(datetime.timedelta(0))
     ):
@@ -1791,6 +1805,22 @@ def test_two_racing_grants_of_the_same_access_leave_exactly_one_revoke(identity_
 
     assert len(calls) == 2  # noqa: PLR2004
     assert len(identity_center.scheduler.schedules) == 1
+
+
+@pytest.mark.parametrize("kind", ["account", "group"])
+def test_of_two_sequential_grants_ending_in_the_same_second_the_later_keeps_its_revoke(identity_center, execute_decision_info, kind):
+    ends_at = access_control.schedule.revoke_ends_at(datetime.timedelta(hours=1))
+    with (
+        patch.object(access_control.schedule, "revoke_ends_at", return_value=ends_at),
+        patch.object(access_control.schedule.secrets, "token_hex", side_effect=["ffffffff", "00000000"]),
+    ):
+        first = _grant(kind, execute_decision_info)
+        second = _grant(kind, execute_decision_info)
+
+    assert first.replaced == []
+    (survivor,) = identity_center.scheduler.schedules
+    assert survivor.endswith("00000000")
+    assert [e.schedule_name[-8:] for e in second.replaced] == ["ffffffff"]
 
 
 @pytest.mark.parametrize("kind", ["account", "group"])

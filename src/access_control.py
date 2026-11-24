@@ -19,11 +19,26 @@ cfg = config.get_config()
 
 session = boto3._get_default_session()
 org_client = session.client("organizations")
-sso_client = session.client("sso-admin", config=config.IDENTITY_CENTER_BOTO_CONFIG)
-identitystore_client = session.client("identitystore", config=config.IDENTITY_CENTER_BOTO_CONFIG)
-sso_create_client = session.client("sso-admin", config=config.IDENTITY_CENTER_CREATE_BOTO_CONFIG)
-identitystore_create_client = session.client("identitystore", config=config.IDENTITY_CENTER_CREATE_BOTO_CONFIG)
-schedule_client = session.client("scheduler")
+schedule_client = session.client("scheduler", config=config.SCHEDULER_BOTO_CONFIG)
+schedule_create_client = session.client("scheduler", config=config.SCHEDULER_CREATE_BOTO_CONFIG)
+
+# Identity Center clients per invocation route: sso-admin, identitystore, and their create-call twins.
+SLACK_ROUTE_CLIENTS = (
+    session.client("sso-admin", config=config.IDENTITY_CENTER_BOTO_CONFIG),
+    session.client("identitystore", config=config.IDENTITY_CENTER_BOTO_CONFIG),
+    session.client("sso-admin", config=config.IDENTITY_CENTER_CREATE_BOTO_CONFIG),
+    session.client("identitystore", config=config.IDENTITY_CENTER_CREATE_BOTO_CONFIG),
+)
+_cli_sso = session.client("sso-admin", config=config.CLI_IDENTITY_CENTER_BOTO_CONFIG)
+_cli_identitystore = session.client("identitystore", config=config.CLI_IDENTITY_CENTER_BOTO_CONFIG)
+CLI_ROUTE_CLIENTS = (_cli_sso, _cli_identitystore, _cli_sso, _cli_identitystore)
+sso_client, identitystore_client, sso_create_client, identitystore_create_client = SLACK_ROUTE_CLIENTS
+
+
+def use_route_clients(cli: bool) -> None:
+    """lambda_handler calls this per invocation, since a warm container serves both routes."""
+    global sso_client, identitystore_client, sso_create_client, identitystore_create_client  # noqa: PLW0603
+    sso_client, identitystore_client, sso_create_client, identitystore_create_client = CLI_ROUTE_CLIENTS if cli else SLACK_ROUTE_CLIENTS
 
 
 class DecisionReason(Enum):
@@ -362,9 +377,10 @@ def _ends_request(decision: AccessRequestDecision | ApproveRequestDecision) -> b
 
 @dataclass
 class GrantResult:
-    """How a grant ended, short of a failure, which raises. Every outcome keeps the new revoke scheduled at ends_at.
-    provisioning: Identity Center was still creating the assignment at the deadline.
+    """How a grant ended; a refused grant raises sso.GrantRejected instead. The new revoke stays scheduled at ends_at.
+    provisioning: Identity Center was still creating the assignment at the deadline; every revoke is kept.
     unconfirmed: why the grant's outcome is unknown; every revoke of the same access is kept.
+    replaced: the earlier revokes of the same access this grant deleted, so their requests show Extended.
     warnings: what went wrong after a confirmed grant, for the request's thread."""
 
     ends_at: datetime.datetime
@@ -377,14 +393,13 @@ class GrantResult:
 def _grant_revoke_first(
     revoke_event: RevokeEvent | GroupRevokeEvent,
     grant: Callable[[], bool],
-    log_grant: Callable[[], Exception | None],
-    log_incomplete: Callable[[str], None],
+    audit: Callable[..., Exception | None],
 ) -> GrantResult:
     """Schedules the revoke, then grants: no failure can leave access live without a revoke. grant() returns
     False while still provisioning and raises sso.GrantRejected when nothing was granted; any other error
     leaves the outcome unknown. Only a confirmed grant replaces older revokes of the same access."""
     ends_at = schedule.revoke_ends_at(revoke_event.permission_duration)
-    schedule.create_revoke_schedule(schedule_client, revoke_event, ends_at)
+    schedule.create_revoke_schedule(schedule_create_client, revoke_event, ends_at)
     try:
         done = grant()
     except sso.GrantRejected:
@@ -396,22 +411,25 @@ def _grant_revoke_first(
         raise
     except Exception as e:
         logger.exception(f"Grant outcome unknown, keeping every revoke of this access: {e}")
-        log_incomplete(f"grant outcome unknown: {e}")
+        audit("incomplete", f"grant outcome unknown: {e}")
         return GrantResult(ends_at=ends_at, unconfirmed=str(e))
     if not done:
-        log_incomplete("provisioning still in progress at deadline")
+        audit("incomplete", "provisioning still in progress at deadline")
         return GrantResult(ends_at=ends_at, provisioning=True)
 
     result = GrantResult(ends_at=ends_at)
     # A failed audit write must not cost the replacement (#238); CloudWatch keeps the entry.
-    if audit_error := log_grant():
-        log_incomplete(f"granted but grant audit write failed: {audit_error}")
+    if audit_error := audit("grant"):
+        audit("incomplete", f"granted but grant audit write failed: {audit_error}")
         result.warnings.append(f"the audit record could not be written: {audit_error}")
     try:
-        result.replaced = schedule.replace_older_revokes(schedule_client, revoke_event, ends_at)
+        result.replaced, failures = schedule.replace_older_revokes(schedule_client, revoke_event, ends_at)
     except Exception as e:
         logger.exception(f"Failed to replace older revokes of the same access: {e}")
-        result.warnings.append(f"an earlier revoke of this access could not be removed, so access may end at that earlier time: {e}")
+        failures = [e]
+    result.warnings.extend(
+        f"an earlier revoke of this access could not be removed, so access may end at that earlier time: {e}" for e in failures
+    )
     return result
 
 
@@ -544,7 +562,7 @@ def execute_decision(  # noqa: PLR0913
             request_id = status.request_id
             return sso.AccountAssignmentStatus.is_ready(status)
 
-        return _grant_revoke_first(revoke_event, grant, lambda: audit("grant"), lambda message: audit("incomplete", message))
+        return _grant_revoke_first(revoke_event, grant, audit)
     except Exception as e:
         audit("incomplete", str(e))
         raise
@@ -639,7 +657,7 @@ def execute_decision_on_group_request(  # noqa: PLR0913
             membership_id = sso.grant_group_membership(identitystore_create_client, identitystore_client, group_assignment)
             return True
 
-        return _grant_revoke_first(revoke_event, grant, lambda: audit("grant"), lambda message: audit("incomplete", message))
+        return _grant_revoke_first(revoke_event, grant, audit)
     except Exception as e:
         audit("incomplete", str(e))
         raise

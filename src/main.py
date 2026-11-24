@@ -32,10 +32,18 @@ from errors import AmbiguousSSOUser, ShownOnRequest, SSOUserNotFound, handle_err
 logger = config.get_logger(service="main")
 
 session = boto3.Session()
-schedule_client = session.client("scheduler")
+# Only creates schedules, so it gets the one-attempt config.
+schedule_client = session.client("scheduler", config=config.SCHEDULER_CREATE_BOTO_CONFIG)
 org_client = session.client("organizations")
-sso_client = session.client("sso-admin", config=config.IDENTITY_CENTER_BOTO_CONFIG)
-identity_store_client = session.client("identitystore", config=config.IDENTITY_CENTER_BOTO_CONFIG)
+SLACK_ROUTE_CLIENTS = (
+    session.client("sso-admin", config=config.IDENTITY_CENTER_BOTO_CONFIG),
+    session.client("identitystore", config=config.IDENTITY_CENTER_BOTO_CONFIG),
+)
+CLI_ROUTE_CLIENTS = (
+    session.client("sso-admin", config=config.CLI_IDENTITY_CENTER_BOTO_CONFIG),
+    session.client("identitystore", config=config.CLI_IDENTITY_CENTER_BOTO_CONFIG),
+)
+sso_client, identity_store_client = SLACK_ROUTE_CLIENTS  # rebound per invocation by _use_route_clients
 s3_client = session.client("s3")
 ssm_client = session.client("ssm")
 
@@ -138,12 +146,26 @@ def _transient_aws_error_response() -> dict:
     return _cli_response(503, "Could not verify your request right now due to a transient AWS error. Please try again.")
 
 
-# The CLI waits synchronously behind API Gateway's 29 s integration limit.
-CLI_RESPONSE_BUDGET_SECONDS = 25
+# The CLI waits synchronously behind API Gateway's 29 s integration limit. Polling stops here,
+# leaving time for the audit write, Slack calls and the response.
+CLI_RESPONSE_BUDGET_SECONDS = 20
+CLI_SLACK_TIMEOUT_SECONDS = 5
+SLACK_ROUTE_SLACK_TIMEOUT_SECONDS = 30  # WebClient's default
+
+
+def _use_route_clients(cli: bool) -> None:
+    """The CLI route gets short per-call timeouts; the Slack route's work runs after Slack's ack and can wait longer."""
+    global sso_client, identity_store_client  # noqa: PLW0603
+    access_control.use_route_clients(cli)
+    sso_client, identity_store_client = CLI_ROUTE_CLIENTS if cli else SLACK_ROUTE_CLIENTS
+    # Bolt copies app.client's timeout into each Slack request's client, so it is reset for that route too.
+    app.client.timeout = CLI_SLACK_TIMEOUT_SECONDS if cli else SLACK_ROUTE_SLACK_TIMEOUT_SECONDS
 
 
 def lambda_handler(event: str, context):  # noqa: ANN001, ANN201
-    if _is_cli_event(event):
+    cli = _is_cli_event(event)
+    _use_route_clients(cli)
+    if cli:
         sso.start_deadline(context, CLI_RESPONSE_BUDGET_SECONDS)
         return handle_cli_access_request(event)
     sso.start_deadline(context)
@@ -439,18 +461,20 @@ def handle_cli_access_request(event: dict) -> dict:  # noqa: PLR0911, PLR0912, P
 
 
 def _cli_success_message(result: access_control.GrantResult | None) -> str:
-    ends_at = f"{result.ends_at:%Y-%m-%d %H:%M} UTC" if result else ""
-    if result and result.provisioning:
+    if result is None:
+        return "Request received and posted for approval in Slack."
+    ends_at = f"{result.ends_at:%Y-%m-%d %H:%M} UTC"
+    if result.provisioning:
         return (
             "Access request approved. Identity Center is still provisioning it; "
             f"it should be usable within a few minutes and will be revoked at {ends_at}."
         )
-    if result and result.unconfirmed:
+    if result.unconfirmed:
         return (
             "Access request approved, but SSO Elevator could not confirm the grant; see the request's Slack thread. "
             f"Any access it gave will be revoked at {ends_at}."
         )
-    return "Request received and posted for approval in Slack."
+    return f"Access granted until {ends_at}."
 
 
 def _max_allowed_minutes(cfg: config.Config) -> int:

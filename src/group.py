@@ -24,7 +24,7 @@ cfg = config.get_config()
 session = boto3._get_default_session()
 sso_client: SSOAdminClient = session.client("sso-admin", config=config.IDENTITY_CENTER_BOTO_CONFIG)
 identity_store_client: IdentityStoreClient = session.client("identitystore", config=config.IDENTITY_CENTER_BOTO_CONFIG)
-schedule_client: EventBridgeSchedulerClient = session.client("scheduler")
+schedule_client: EventBridgeSchedulerClient = session.client("scheduler", config=config.SCHEDULER_CREATE_BOTO_CONFIG)  # creates only
 sso_instance = sso.describe_sso_instance(sso_client, cfg.sso_instance_arn)
 identity_store_id = sso_instance.identity_store_id
 

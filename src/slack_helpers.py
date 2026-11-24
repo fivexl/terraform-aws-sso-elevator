@@ -529,14 +529,14 @@ def report_grant_outcome(  # noqa: PLR0913
     card: RequestCard,
     decided_by: str,
     auto: bool,
-    result: "access_control.GrantResult | None",
+    result: access_control.GrantResult | None,
     error: Exception | None,
     dm_requester: bool,
 ) -> None:
-    """Shows how a grant ended on its request message, in the thread and by DM.
-    Raises ShownOnRequest for a failed grant once the request shows it."""
+    """Shows how a grant ended on its request message, in the thread and by DM: result when it ended, else
+    error. Raises ShownOnRequest for a failed grant once the request shows it."""
     requester = card.requester_slack_id
-    if error is None and result is not None:
+    if result is not None:
         ends_at = slack_time(result.ends_at)
         if result.unconfirmed:
             state = RequestState.unconfirmed(decided_by, result.ends_at)
@@ -560,6 +560,7 @@ def report_grant_outcome(  # noqa: PLR0913
             send_dm(client, requester, f"{card.subject}: {text}")
         mark_requests_extended(client, result.replaced, card.subject, channel_id, ts)
         return
+    assert error is not None
     text = f"Granting access failed: {error}"
     updated = update_request_message(client, channel_id, ts, card, RequestState.failed_with("Granting access failed"))
     replied = post_thread_reply(client, channel_id, ts, text)
@@ -567,7 +568,7 @@ def report_grant_outcome(  # noqa: PLR0913
         send_dm(client, requester, text)
     if updated or replied:
         raise ShownOnRequest(text) from error
-    raise error  # type: ignore
+    raise error
 
 
 def already_decided_reply(approver_slack_id: str) -> str:

@@ -37,6 +37,14 @@ IDENTITY_CENTER_BOTO_CONFIG = botocore.config.Config(
 IDENTITY_CENTER_CREATE_BOTO_CONFIG = IDENTITY_CENTER_BOTO_CONFIG.merge(
     botocore.config.Config(retries={"mode": "standard", "total_max_attempts": 1})
 )
+# The CLI route answers within API Gateway's 29 s limit, so each call gets one short attempt.
+CLI_IDENTITY_CENTER_BOTO_CONFIG = IDENTITY_CENTER_BOTO_CONFIG.merge(
+    botocore.config.Config(read_timeout=5, retries={"mode": "standard", "total_max_attempts": 1})
+)
+
+SCHEDULER_BOTO_CONFIG = botocore.config.Config(connect_timeout=2, read_timeout=5, retries={"mode": "standard", "total_max_attempts": 3})
+# One attempt: a retried CreateSchedule after a lost response fails as "already exists".
+SCHEDULER_CREATE_BOTO_CONFIG = SCHEDULER_BOTO_CONFIG.merge(botocore.config.Config(retries={"mode": "standard", "total_max_attempts": 1}))
 
 
 def is_snap_start_init() -> bool:

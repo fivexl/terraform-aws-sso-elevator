@@ -339,14 +339,14 @@ def test_grant_account_assignment_polls_until_it_succeeds(deadline):  # noqa: AN
     assert sso.grant_account_assignment(client, client, ASSIGNMENT).status == "SUCCEEDED"
 
 
-def test_grant_account_assignment_stops_waiting_at_the_deadline(deadline):  # noqa: ANN001
+def test_grant_account_assignment_with_no_time_left_skips_the_describe_call(deadline):  # noqa: ANN001
+    """The CLI's budget may be spent by the time the create returns; one more call would only delay its answer."""
     deadline(0)
     client = MagicMock()
     client.create_account_assignment.return_value = {"AccountAssignmentCreationStatus": _status("IN_PROGRESS")}
-    client.describe_account_assignment_creation_status.return_value = {"AccountAssignmentCreationStatus": _status("IN_PROGRESS")}
 
     assert sso.grant_account_assignment(client, client, ASSIGNMENT).status == "IN_PROGRESS"
-    client.describe_account_assignment_creation_status.assert_called_once()
+    client.describe_account_assignment_creation_status.assert_not_called()
 
 
 def test_grant_account_assignment_rejects_a_failed_creation(deadline):  # noqa: ANN001
@@ -459,12 +459,32 @@ def test_account_assignment_creation_in_flight_is_false_with_nothing_matching():
     assert sso.account_assignment_creation_in_flight(client, ASSIGNMENT) is False
 
 
-def test_same_access_ignores_names_and_compares_users():
+def test_account_assignment_creation_in_flight_ignores_one_that_has_since_succeeded():
+    client = MagicMock()
+    client.get_paginator.return_value.paginate.return_value = [{"AccountAssignmentsCreationStatus": [{"RequestId": "a"}]}]
+    client.describe_account_assignment_creation_status.return_value = {"AccountAssignmentCreationStatus": _status("SUCCEEDED", "a")}
+
+    assert sso.account_assignment_creation_in_flight(client, ASSIGNMENT) is False
+
+
+def test_account_assignment_creation_in_flight_skips_operations_missing_fields():
+    """A listed operation without a RequestId, or a status without a target, cannot be this assignment's."""
+    client = MagicMock()
+    client.get_paginator.return_value.paginate.return_value = [{"AccountAssignmentsCreationStatus": [{}, {"RequestId": "a"}]}]
+    client.describe_account_assignment_creation_status.return_value = {
+        "AccountAssignmentCreationStatus": {"Status": "IN_PROGRESS", "RequestId": "a"}
+    }
+
+    assert sso.account_assignment_creation_in_flight(client, ASSIGNMENT) is False
+    client.describe_account_assignment_creation_status.assert_called_once()
+
+
+def test_access_key_ignores_names_and_compares_users():
     renamed = sso.GroupAssignment(group_name="renamed", group_id="g-1", user_principal_id="u-1", identity_store_id="d-1")
     other_user = sso.GroupAssignment(group_name="g", group_id="g-1", user_principal_id="u-2", identity_store_id="d-1")
     listed = sso.AccountAssignment(account_id="111111111111", permission_set_arn="ps", principal_id="u-1", principal_type="USER")
 
-    assert sso.same_access(GROUP_ASSIGNMENT, renamed)
-    assert not sso.same_access(GROUP_ASSIGNMENT, other_user)
-    assert sso.same_access(ASSIGNMENT, listed)
-    assert not sso.same_access(ASSIGNMENT, GROUP_ASSIGNMENT)
+    assert sso.access_key(GROUP_ASSIGNMENT) == sso.access_key(renamed)
+    assert sso.access_key(GROUP_ASSIGNMENT) != sso.access_key(other_user)
+    assert sso.access_key(ASSIGNMENT) == sso.access_key(listed)
+    assert sso.access_key(ASSIGNMENT) != sso.access_key(GROUP_ASSIGNMENT)

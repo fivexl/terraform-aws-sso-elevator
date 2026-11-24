@@ -38,7 +38,7 @@ cfg = config.get_config()
 org_client = boto3.client("organizations")  # type: ignore  # noqa: PGH003
 sso_client = boto3.client("sso-admin", config=config.IDENTITY_CENTER_BOTO_CONFIG)  # type: ignore # noqa: PGH003
 identitystore_client = boto3.client("identitystore", config=config.IDENTITY_CENTER_BOTO_CONFIG)  # type: ignore # noqa: PGH003
-scheduler_client = boto3.client("scheduler")  # type: ignore # noqa: PGH003
+scheduler_client = boto3.client("scheduler", config=config.SCHEDULER_BOTO_CONFIG)  # type: ignore # noqa: PGH003
 events_client = boto3.client("events")  # type: ignore # noqa: PGH003
 ssm_client = boto3.client("ssm")  # type: ignore # noqa: PGH003
 lambda_client = boto3.client("lambda")  # type: ignore # noqa: PGH003
@@ -279,14 +279,9 @@ def report_scheduled_revocation(  # noqa: PLR0913
     subject: str,
     ended: str,
     untracked: str,
-    found: bool = True,
 ) -> None:
     """Flips the request message to Ended with a thread reply; without one, posts
-    a standalone notice. Never raises: the revocation itself already happened.
-    found=False: the access was already gone, so a request that does not show it as live keeps its state."""
-    if not found:
-        report_nothing_to_revoke(slack_client, revoke_event, subject, ended)
-        return
+    a standalone notice. Never raises: the revocation itself already happened."""
     try:
         if revoke_event.channel_id and revoke_event.message_ts:
             if slack_helpers.end_request_message(
@@ -349,14 +344,16 @@ def handle_scheduled_account_assignment_deletion(  # noqa: PLR0913
     logger.info("Handling scheduled account assignment deletion", extra={"revoke_event": revoke_event})
 
     user_account_assignment = revoke_event.user_account_assignment
-    request_id, error_message = "NA", None
-    if sso.account_assignment_exists(sso_client, user_account_assignment):
+    request_id = "NA"
+    found = sso.account_assignment_exists(sso_client, user_account_assignment)
+    if not found:
+        if sso.account_assignment_creation_in_flight(sso_client, user_account_assignment):
+            # Raising hands the event to the async retries, by when the creation has finished.
+            raise RuntimeError("The account assignment is still being created; the revoke will be retried")
+        # A creation that finished between the two checks is no longer in flight, but exists now.
+        found = sso.account_assignment_exists(sso_client, user_account_assignment)
+    if found:
         request_id = sso.delete_account_assignment_and_wait_for_result(sso_client, user_account_assignment).request_id
-    elif sso.account_assignment_creation_in_flight(sso_client, user_account_assignment):
-        # Raising hands the event to the async retries, by when the creation has finished.
-        raise RuntimeError("The account assignment is still being created; the revoke will be retried")
-    else:
-        error_message = NOT_FOUND_AT_REVOKE
     permission_set = sso.describe_permission_set(
         sso_client,
         sso_instance_arn=user_account_assignment.instance_arn,
@@ -379,7 +376,7 @@ def handle_scheduled_account_assignment_deletion(  # noqa: PLR0913
             sso_user_principal_id=user_account_assignment.user_principal_id,
             audit_entry_type="account",
             request_source=revoke_event.request_source,
-            error_message=error_message,
+            error_message=None if found else NOT_FOUND_AT_REVOKE,
         ),
     )
     schedule.delete_schedule(scheduler_client, revoke_event.schedule_name)
@@ -391,14 +388,12 @@ def handle_scheduled_account_assignment_deletion(  # noqa: PLR0913
         logger.exception(f"Failed to describe account {account_id} for the revocation notice: {e}")
         account_name = account_id
     subject = slack_helpers.account_subject(permission_set.name, account_name, account_id)
+    ended = f"{slack_helpers.escape_mrkdwn(permission_set.name)} removed from {slack_helpers.escape_mrkdwn(account_name)} #{account_id}"
+    if not found:
+        report_nothing_to_revoke(slack_client, revoke_event, subject, ended)
+        return
     report_scheduled_revocation(
-        cfg,
-        slack_client,
-        revoke_event,
-        subject=subject,
-        ended=f"{slack_helpers.escape_mrkdwn(permission_set.name)} removed from {slack_helpers.escape_mrkdwn(account_name)} #{account_id}",
-        untracked=f"{subject} for <@{revoke_event.requester.id}>",
-        found=error_message is None,
+        cfg, slack_client, revoke_event, subject=subject, ended=ended, untracked=f"{subject} for <@{revoke_event.requester.id}>"
     )
 
 
@@ -433,6 +428,9 @@ def handle_scheduled_group_assignment_deletion(
     )
     schedule.delete_schedule(scheduler_client, group_revoke_event.schedule_name)
     group = slack_helpers.group_subject(group_assignment.group_name)
+    if not found:
+        report_nothing_to_revoke(slack_client, group_revoke_event, group, f"removed from {group}")
+        return
     report_scheduled_revocation(
         cfg,
         slack_client,
@@ -440,7 +438,6 @@ def handle_scheduled_group_assignment_deletion(
         subject=group,
         ended=f"removed from {group}",
         untracked=f"<@{group_revoke_event.requester.id}> removed from {group}",
-        found=found,
     )
 
 
@@ -581,7 +578,7 @@ def handle_sso_elevator_group_scheduled_revocation(  # noqa: PLR0913
             )
             continue
         else:
-            # Removed since it was listed (by hand or a racing timer-fired revoke); failing here would skip the account pass.
+            # Gone since it was listed (by hand or a racing timer-fired revoke): nothing to audit or report.
             if not remove_group_membership(group_assignment, identitystore_client):
                 continue
             sweep_audit.log(

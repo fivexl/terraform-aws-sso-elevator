@@ -3,6 +3,7 @@ import re
 from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
 
+import botocore.exceptions
 import pytest
 
 import entities
@@ -19,14 +20,14 @@ def test_revoke_schedule_names_are_unique_and_fit_the_scheduler_limit():
         names = {schedule.revoke_schedule_name() for _ in range(100)}
 
     assert len(names) == 100
-    assert all(len(name) == schedule.SCHEDULE_NAME_MAX_LENGTH and name.startswith("r" * 36) for name in names)
+    assert all(len(name) == schedule.SCHEDULE_NAME_MAX_LENGTH and name.startswith("r" * 29) for name in names)
 
 
 def test_revoke_schedule_name_keeps_a_short_function_name_whole():
     with patch.object(schedule, "cfg", MagicMock(revoker_function_name="revoker")):
         name = schedule.revoke_schedule_name()
 
-    assert re.fullmatch(r"revoker\d{4}(-\d{2}){5}-[0-9a-f]{8}", name)
+    assert re.fullmatch(r"revoker\d{4}(-\d{2}){5}-\d{6}-[0-9a-f]{8}", name)
 
 
 USER = entities.slack.User(id="U1", email="u@example.com", real_name="U")
@@ -94,12 +95,47 @@ def test_two_racing_grants_leave_exactly_one_revoke(assignment):  # noqa: ANN001
     _scheduled(client, second, NOW)
 
     with patch.object(schedule, "cfg", MagicMock(schedule_group_name="g")):
-        replaced_by_first = schedule.replace_older_revokes(client, first, NOW)
-        replaced_by_second = schedule.replace_older_revokes(client, second, NOW)
+        replaced_by_first, _ = schedule.replace_older_revokes(client, first, NOW)
+        replaced_by_second, _ = schedule.replace_older_revokes(client, second, NOW)
 
     assert list(client.schedules) == ["revoke-b"]
     assert replaced_by_first == []
     assert [e.schedule_name for e in replaced_by_second] == ["revoke-a"]
+
+
+@pytest.mark.parametrize("assignment", [ASSIGNMENT, GROUP_ASSIGNMENT])
+def test_of_two_sequential_grants_ending_in_the_same_second_the_later_keeps_its_revoke(assignment):  # noqa: ANN001
+    """Real names, with the random part reversed: creation order, not chance, breaks the tie."""
+    client = FakeScheduler()
+    with (
+        patch.object(schedule, "cfg", MagicMock(revoker_function_name="revoker", schedule_group_name="g")),
+        patch.object(schedule.secrets, "token_hex", side_effect=["ffffffff", "00000000"]),
+    ):
+        first = _revoke_event(schedule.revoke_schedule_name(), assignment)
+        _scheduled(client, first, NOW)
+        assert schedule.replace_older_revokes(client, first, NOW) == ([], [])
+        second = _revoke_event(schedule.revoke_schedule_name(), assignment)
+        _scheduled(client, second, NOW)
+        replaced, _ = schedule.replace_older_revokes(client, second, NOW)
+
+    assert list(client.schedules) == [second.schedule_name]
+    assert [e.schedule_name for e in replaced] == [first.schedule_name]
+
+
+def test_a_failed_deletion_does_not_stop_the_others():
+    """Deleted ones are reported as replaced; the one that failed stays and is reported as a failure."""
+    client = FakeScheduler(fail_delete={"revoke-a"})
+    for name in ("revoke-a", "revoke-b"):
+        _scheduled(client, _revoke_event(name), NOW)
+    new = _revoke_event("revoke-new")
+    _scheduled(client, new, NOW)
+
+    with patch.object(schedule, "cfg", MagicMock(schedule_group_name="g")):
+        replaced, failures = schedule.replace_older_revokes(client, new, NOW)
+
+    assert [e.schedule_name for e in replaced] == ["revoke-b"]
+    assert [e.response["Error"]["Code"] for e in failures] == ["InternalServerException"]
+    assert set(client.schedules) == {"revoke-a", "revoke-new"}
 
 
 def test_a_later_revoke_survives_a_shorter_regrant():
@@ -110,7 +146,7 @@ def test_a_later_revoke_survives_a_shorter_regrant():
     _scheduled(client, shorter, NOW)
 
     with patch.object(schedule, "cfg", MagicMock(schedule_group_name="g")):
-        assert schedule.replace_older_revokes(client, shorter, NOW) == []
+        assert schedule.replace_older_revokes(client, shorter, NOW) == ([], [])
 
     assert set(client.schedules) == {"revoke-long", "revoke-short"}
 
@@ -127,7 +163,7 @@ def test_replacement_leaves_other_access_alone():
         _scheduled(client, event, NOW)
 
     with patch.object(schedule, "cfg", MagicMock(schedule_group_name="g")):
-        assert schedule.replace_older_revokes(client, new, NOW + timedelta(hours=1)) == []
+        assert schedule.replace_older_revokes(client, new, NOW + timedelta(hours=1)) == ([], [])
 
     assert set(client.schedules) == {"revoke-other", "revoke-group", "revoke-new"}
 
@@ -157,3 +193,43 @@ def test_old_group_revoke_events_with_a_membership_id_still_parse():
 
     assert isinstance(event, ScheduledGroupRevokeEvent)
     assert event.revoke_event.group_assignment == GROUP_ASSIGNMENT
+
+
+@pytest.mark.parametrize("expression", ["rate(5 minutes)", "cron(0 12 * * ? *)", "at(not-a-time)", ""])
+def test_schedule_expiry_is_none_for_anything_but_a_one_time_expression(expression):  # noqa: ANN001
+    assert schedule._schedule_expiry({"ScheduleExpression": expression}) is None  # noqa: SLF001
+
+
+def test_get_schedules_skips_a_schedule_deleted_after_it_was_listed():
+    client = FakeScheduler()
+    _scheduled(client, _revoke_event("revoke-gone"), NOW)
+    _scheduled(client, _revoke_event("revoke-kept"), NOW)
+    get_schedule = client.get_schedule
+
+    def deleted_meanwhile(Name, **kwargs):  # noqa: ANN001, ANN003, ANN202, N803
+        if Name == "revoke-gone":
+            del client.schedules[Name]
+        return get_schedule(Name=Name, **kwargs)
+
+    client.get_schedule = deleted_meanwhile
+    with patch.object(schedule, "cfg", MagicMock(schedule_group_name="g")):
+        assert [s["Name"] for s in schedule.get_schedules(client)] == ["revoke-kept"]
+
+
+def test_get_schedules_raises_other_errors():
+    client = FakeScheduler()
+    _scheduled(client, _revoke_event("revoke-1"), NOW)
+    client.get_schedule = MagicMock(
+        side_effect=botocore.exceptions.ClientError({"Error": {"Code": "AccessDeniedException"}}, "GetSchedule")
+    )
+
+    with patch.object(schedule, "cfg", MagicMock(schedule_group_name="g")), pytest.raises(botocore.exceptions.ClientError):
+        schedule.get_schedules(client)
+
+
+def test_fake_scheduler_rejects_a_duplicate_name_like_the_real_one():
+    client = FakeScheduler()
+    _scheduled(client, _revoke_event("revoke-1"), NOW)
+
+    with pytest.raises(botocore.exceptions.ClientError, match="ConflictException"):
+        _scheduled(client, _revoke_event("revoke-1"), NOW)
