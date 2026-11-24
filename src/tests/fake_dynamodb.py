@@ -2,6 +2,7 @@
 delete_item, with the condition expressions the code uses evaluated as DynamoDB would."""
 
 import re
+from typing import Callable
 
 import botocore.exceptions
 
@@ -72,39 +73,58 @@ class FakeTable:
         self.put_error = None
         # Called before each write, so a test can make one fail.
         self.before_write = None
+        # The operation whose next write lands but whose response is lost, so the client sends it again.
+        self.lose_response_of: str | None = None
 
     def _check(self, operation: str, key: str, call: dict) -> None:
         """Validates and evaluates call's condition as DynamoDB would, against the item at key."""
         if self.before_write:
             self.before_write(operation, key)
+        names, values = call.get("ExpressionAttributeNames"), call.get("ExpressionAttributeValues")
+        if names == {} or values == {}:
+            raise _error("ValidationException", operation)
         condition = call.get("ConditionExpression")
         if condition is None:
             return
-        expressions = condition + call.get("UpdateExpression", "")
-        names, values = call.get("ExpressionAttributeNames", {}), call.get("ExpressionAttributeValues", {})
-        if any(k not in expressions for k in (*names, *values)):
+        used = {t.strip() for t in TOKEN.findall(f"{condition} {call.get('UpdateExpression', '')}")}
+        if any(k not in used for k in (*(names or {}), *(values or {}))):
             raise _error("ValidationException", operation)
         item = self.items.get(key)
-        if not _Condition(condition, names, values, item).evaluate():
+        if not _Condition(condition, names or {}, values or {}, item).evaluate():
             old = item if call.get("ReturnValuesOnConditionCheckFailure") == "ALL_OLD" else None
             raise _error("ConditionalCheckFailedException", operation, old)
+
+    def _write(self, operation: str, key: str, call: dict, apply: Callable[[], dict | None]) -> dict | None:
+        self._check(operation, key, call)
+        result = apply()
+        if self.lose_response_of == operation:
+            self.lose_response_of = None
+            # botocore's retry of the same call, against the item the first attempt wrote.
+            self._check(operation, key, call)
+            result = apply()
+        return result
 
     def put_item(self, **call) -> None:  # noqa: ANN003
         if self.put_error:
             raise self.put_error
         key = call["Item"]["pk"]["S"]
-        self._check("PutItem", key, call)
-        self.items[key] = call["Item"]
+        self._write("PutItem", key, call, lambda: self.items.__setitem__(key, call["Item"]))
 
     def update_item(self, **call) -> None:  # noqa: ANN003
         key = call["Key"]["pk"]["S"]
-        self._check("UpdateItem", key, call)
         ((target, value),) = re.findall(r"SET (#?\w+) = (:\w+)", call["UpdateExpression"])
         name = call.get("ExpressionAttributeNames", {}).get(target, target)
-        self.items.setdefault(key, dict(call["Key"]))[name] = call["ExpressionAttributeValues"][value]
+
+        def _apply() -> None:
+            self.items.setdefault(key, dict(call["Key"]))[name] = call["ExpressionAttributeValues"][value]
+
+        self._write("UpdateItem", key, call, _apply)
 
     def delete_item(self, **call) -> dict:  # noqa: ANN003
         key = call["Key"]["pk"]["S"]
-        self._check("DeleteItem", key, call)
-        item = self.items.pop(key, None)
-        return {"Attributes": item} if call.get("ReturnValues") == "ALL_OLD" and item else {}
+
+        def _apply() -> dict:
+            item = self.items.pop(key, None)
+            return {"Attributes": item} if call.get("ReturnValues") == "ALL_OLD" and item else {}
+
+        return self._write("DeleteItem", key, call, _apply)

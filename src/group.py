@@ -109,6 +109,7 @@ def handle_request_for_group_access_submittion(
             identity_store_id=identity_store_id,
             channel_id=cfg.slack_channel_id,
             message_ts=ts,
+            start_granting=None,  # no click, so no lock
         )
     except Exception as e:  # noqa: BLE001
         grant_error = e
@@ -194,32 +195,32 @@ def handle_group_button_click(payload: slack_helpers.ButtonClickedPayload, clien
     if lock is None:
         return None
     decided_by = slack_helpers.approved_by(approver.id)
+    result, grant_error = None, None
     try:
         slack_helpers.update_request_message(
             client, payload.channel_id, payload.thread_ts, card, slack_helpers.RequestState.processing(decided_by)
         )
-        lock.start_granting()
+        try:
+            result = access_control.execute_decision_on_group_request(
+                decision=decision,
+                group=sso.describe_group(identity_store_id, request.group_id, identity_store_client),
+                permission_duration=request.permission_duration,
+                approver=approver,
+                requester=requester,
+                reason=request.reason,
+                identity_store_id=identity_store_id,
+                channel_id=payload.channel_id,
+                message_ts=payload.thread_ts,
+                start_granting=lock.start_granting,
+            )
+        except click_lock.LockLost as e:
+            logger.warning(f"Another click took this request before the grant: {e}")
+            return None
+        except Exception as e:  # noqa: BLE001
+            grant_error = e
+            logger.exception(f"execute_decision_on_group_request failed: {e}", extra={"decision": decision.dict()})
     finally:
-        lock.release()
-
-    result, grant_error = None, None
-    try:
-        result = access_control.execute_decision_on_group_request(
-            decision=decision,
-            group=sso.describe_group(identity_store_id, request.group_id, identity_store_client),
-            permission_duration=request.permission_duration,
-            approver=approver,
-            requester=requester,
-            reason=request.reason,
-            identity_store_id=identity_store_id,
-            channel_id=payload.channel_id,
-            message_ts=payload.thread_ts,
-        )
-    except Exception as e:  # noqa: BLE001
-        grant_error = e
-        logger.exception(f"execute_decision_on_group_request failed: {e}", extra={"decision": decision.dict()})
-    finally:
-        lock.finish()
+        lock.end()
 
     slack_helpers.report_grant_outcome(
         client,

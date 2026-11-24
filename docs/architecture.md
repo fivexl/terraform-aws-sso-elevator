@@ -41,18 +41,6 @@ Items expire after an hour. Lambda drops an asynchronous event older than 4 minu
 
 If the item cannot be stored, or Lambda rejects the invoke with a 4xx, nothing runs. A button click gets an ephemeral "Could not process your click right now, please try again", and its buttons stay live. A shortcut or form gets a direct message, "Could not submit your access request right now, please try again"; the typed input is lost. If the invoke times out or Lambda answers with a 5xx, the item may still run, so it is kept and the user is told "Your click may not have gone through; if nothing happens within a minute, try again."
 
-### Click Lock
-
-Two clicks on the same request can run at once in different Lambda containers: two Approves, or an Approve and a Discard. A lock item per request message, `request#<channel id>#<message ts>`, lets only one of them decide. Only conditional writes change it, and it expires after 7 days.
-
-- Approve takes the lock after the approval rules permit the approver. Discard takes it before updating the request message.
-- The lock is `claimed` while the request message changes to Processing, `granting` once the grant starts, and `done` when the grant ends or the request shows Discarded.
-- A click that finds the lock held replies "this request was already decided by another click". A `granting` or `done` lock is never taken over. A `claimed` lock older than `lambda_timeout` plus a minute belongs to a run that died, and the next click takes it over.
-- A run that stops before the grant gives the lock back, so a failed Discard leaves the buttons usable. A run that dies after showing Processing leaves no buttons; the requester submits again.
-- If DynamoDB fails, the click gets the ephemeral "Could not process your click right now, please try again" and the request stays Pending.
-
-Identity Center's `ConflictException` remains the backstop for a grant that races outside the lock, such as during a deploy.
-
 ### Dead-Letter Messages
 
 With `aws_sns_topic_subscription_email` set, a deferred run sends its event to the dead-letter SNS topic only when it times out, crashes outside its listener, cannot delete its item, or is dropped by Lambda. Bolt catches an error raised inside a listener, so a run that fails there, or ends with a non-200 status, sends nothing. For the requester that event is only the reference message:
@@ -72,6 +60,16 @@ With `aws_sns_topic_subscription_email` set, a deferred run sends its event to t
 `channel_id` and `message_ts` are present for a button click only. The requester's logs name each run by the last 8 characters of `lazy_ref`. The requester cannot read an item without deleting it, since it has no read access to the table, and the item is gone once its run starts or its hour is up. A run that cannot delete its item, including when DynamoDB's answer is lost, fails, so its reference reaches the topic rather than being dropped as already run. Revoker and attribute-syncer dead-letter messages are unchanged.
 
 At DEBUG, Slack Bolt logs every incoming Slack request in full, including the verification token and response URLs. `log_level` does not reach Bolt's logger, but a DEBUG root logger does, such as Lambda's own application log level set to DEBUG. Use that only briefly, and only where the logs are as protected as the Slack secrets.
+
+## Click Lock
+
+Two clicks on the same request can run at once in different Lambda containers: two Approves, or an Approve and a Discard. A lock item per request message, `request#<channel id>#<message ts>`, lets only one of them decide. Only conditional writes change it, and it expires after 7 days.
+
+- Approve takes the lock after the approval rules permit the approver. Discard takes it before updating the request message.
+- The lock is `claimed` while the request message changes to Processing and the requester's Identity Center user is resolved. It turns `granting` just before the revoke is scheduled, and `done` when the grant ends or the request shows Discarded. Marking it `done` is tried twice.
+- A click that finds the lock held replies "this request was already decided by another click". A `granting` or `done` lock is never taken over. A `claimed` lock older than `lambda_timeout` plus a minute, and at least 5 minutes old, belongs to a run that died; the next click takes it over. The 5-minute floor outlasts Lambda's 4-minute limit on queued events, so a click queued behind a Discard whose `done` write failed never takes it over.
+- A run that stops before the grant gives the lock back, so a failed Discard leaves the buttons usable. A run that dies after showing Processing leaves no buttons; the requester submits again.
+- If DynamoDB fails, the click gets the ephemeral "Could not process your click right now, please try again" and the request stays Pending.
 
 ## Outage Behaviour
 

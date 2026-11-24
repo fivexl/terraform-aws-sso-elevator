@@ -47,7 +47,9 @@ def group_module():
         mock_session.return_value.client.return_value = MagicMock()
         import group
 
-        yield group
+        # Every click takes the lock; a MagicMock table would let any click win.
+        with patch.object(group.click_lock, "dynamodb", FakeTable()):
+            yield group
     sys.modules.pop("group", None)
 
 
@@ -227,14 +229,22 @@ def _payload(group_module, action: entities.ApproverAction = entities.ApproverAc
     )
 
 
-def _click(group_module, client, payload, decide=None, execute=None, group_ids=None):  # noqa: ANN001, ANN202, PLR0913
+def _click(group_module, client, payload, decide=None, execute=None, group_ids=None, granting=True):  # noqa: ANN001, ANN202, PLR0913
+    """execute stands in for execute_decision_on_group_request, after the lock's start_granting unless granting is False."""
     approve = access_control.ApproveRequestDecision(grant=True, permit=True, based_on_statements=frozenset())
+    run = execute or _granted
+
+    def _execute(**kwargs):  # noqa: ANN003, ANN202
+        if granting:
+            kwargs["start_granting"]()
+        return run(**kwargs)
+
     with (
         patch.object(group_module.slack_helpers, "get_user", side_effect=[APPROVER_1, REQUESTER]),
         patch.object(group_module.sso, "describe_group", return_value=GROUP),
         patch.object(group_module.access_control, "get_requester_group_ids_if_needed", side_effect=group_ids or (lambda *_: frozenset())),
         patch.object(group_module.access_control, "make_decision_on_approve_request", side_effect=decide or (lambda **_: approve)),
-        patch.object(group_module.access_control, "execute_decision_on_group_request", side_effect=execute or _granted) as mock_exec,
+        patch.object(group_module.access_control, "execute_decision_on_group_request", side_effect=_execute) as mock_exec,
     ):
         group_module.handle_group_button_click(payload=payload, client=client, context={"user_id": APPROVER_1.id})
     return mock_exec
@@ -312,9 +322,7 @@ def test_group_button_click_shows_an_unconfirmed_grant_on_the_card(group_module,
 
 @pytest.fixture
 def lock_table(group_module):
-    table = FakeTable()
-    with patch.object(group_module.click_lock, "dynamodb", table):
-        yield table
+    return group_module.click_lock.dynamodb
 
 
 def _race(group_module, client, first, second, during):  # noqa: ANN001, ANN202
@@ -380,6 +388,54 @@ def test_group_discard_that_fails_to_show_releases_the_request(group_module, sla
     assert lock_table.items == {}
 
     _click(group_module, slack_client, _payload(group_module)).assert_called_once()
+
+
+def test_group_click_taken_over_before_the_grant_grants_nothing(group_module, slack_client, lock_table):
+    grant = MagicMock()
+
+    def _before_write(operation: str, key: str) -> None:
+        if operation == "UpdateItem":
+            lock_table.items[key]["owner"] = {"S": "another-click"}
+
+    lock_table.before_write = _before_write
+
+    _click(group_module, slack_client, _payload(group_module), execute=grant)
+
+    grant.assert_not_called()
+    assert slack_client.chat_update.call_args.kwargs["text"].startswith(":hourglass_flowing_sand: *Processing")
+    assert _thread_replies(slack_client) == []
+    (item,) = lock_table.items.values()
+    assert (item["owner"]["S"], item["phase"]["S"]) == ("another-click", "claimed")
+
+
+def _user_not_found(**_kwargs):  # noqa: ANN202, ANN003
+    raise RuntimeError("user not found")
+
+
+def test_group_click_failing_before_granting_releases_the_request(group_module, slack_client, lock_table):
+    _click(group_module, slack_client, _payload(group_module), execute=_user_not_found, granting=False)
+
+    assert slack_client.chat_update.call_args.kwargs["text"].startswith(":x: *Failed · group TestGroup")
+    assert lock_table.items == {}
+
+
+def test_group_click_ends_done_after_a_failed_grant(group_module, slack_client, lock_table):
+    _click(group_module, slack_client, _payload(group_module), execute=_user_not_found)
+
+    assert [i["phase"]["S"] for i in lock_table.items.values()] == ["done"]
+
+
+def test_group_discard_without_dynamodb_asks_to_retry_and_discards_nothing(group_module, slack_client, lock_table):
+    lock_table.put_error = ClientError({"Error": {"Code": "InternalServerError"}}, "PutItem")
+
+    with patch.object(group_module.s3, "log_operation_best_effort") as audit:
+        _click(group_module, slack_client, _payload(group_module, DISCARD))
+
+    slack_client.chat_update.assert_not_called()
+    audit.assert_not_called()
+    slack_client.chat_postEphemeral.assert_called_once_with(
+        channel="C_CHAN", user=APPROVER_1.id, text=group_module.click_lock.lazy_runner.CLICK_FAILED
+    )
 
 
 def test_group_button_click_without_dynamodb_asks_to_retry_and_grants_nothing(group_module, slack_client, lock_table):

@@ -3,10 +3,8 @@ DynamoDB table. Only conditional writes change the lock. See docs/architecture.m
 
 import time
 import uuid
-from typing import Callable
 
 import boto3
-from botocore.exceptions import ClientError
 from slack_sdk import WebClient
 
 import config
@@ -15,33 +13,29 @@ import slack_helpers
 
 logger = config.get_logger(service="click_lock")
 
+# The lock is used only in the deferred run, so it gets that run's DynamoDB settings.
 dynamodb = boto3._get_default_session().client("dynamodb", config=lazy_runner.DEFERRED_BOTO_CONFIG)
 
 CLAIMED, GRANTING, DONE = "claimed", "granting", "done"
 TTL_SECONDS = 7 * 24 * 3600
 # A run ends within the Lambda timeout, so a claim older than that plus this margin has a dead owner.
 STALE_MARGIN_SECONDS = 60
+# Above Lambda's 240 s maximum event age: an Approve still queued behind a Discard whose done write
+# failed is dropped before that Discard's claim turns stale.
+MIN_STALE_SECONDS = 300
 
 CLAIMABLE = "attribute_not_exists(pk) OR (#phase = :claimed AND #taken_at < :stale)"
 OWNED = "#owner = :owner"
 OWNED_CLAIM = "#owner = :owner AND #phase = :claimed"
-NAMES = {"#phase": "phase", "#owner": "owner", "#taken_at": "taken_at"}
+SET_PHASE = "SET #phase = :phase"
 
 
-def _conditional(call: Callable, condition: str, values: dict, **kwargs) -> dict:  # noqa: ANN003
-    """DynamoDB rejects expression names or values the expressions don't use, so pass only those."""
-    expressions = condition + kwargs.get("UpdateExpression", "")
-    return call(
-        TableName=config.get_config().requester_table_name,
-        ConditionExpression=condition,
-        ExpressionAttributeNames={k: v for k, v in NAMES.items() if k in expressions},
-        ExpressionAttributeValues={k: v for k, v in values.items() if k in expressions},
-        **kwargs,
-    )
+class LockLost(Exception):
+    """Another click took the request between this click's claim and its grant."""
 
 
-def _is_condition_failure(error: Exception) -> bool:
-    return isinstance(error, ClientError) and error.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException"
+def _s(value: str) -> dict:
+    return {"S": value}
 
 
 class Lock:
@@ -49,56 +43,90 @@ class Lock:
     done, no other click may take the request."""
 
     def __init__(self, channel_id: str, ts: str) -> None:
-        self.key = {"pk": {"S": f"request#{channel_id}#{ts}"}}
+        self.key = {"pk": _s(f"request#{channel_id}#{ts}")}
         # Unique per claim; a deferred run's Bolt context carries no Lambda request id.
         self.owner = uuid.uuid4().hex
         self.phase: str | None = None
         self.where = {"lock_key": self.key["pk"]["S"], "channel_id": channel_id, "message_ts": ts}
 
-    def _values(self, **extra: str) -> dict:
-        return {":owner": {"S": self.owner}, ":claimed": {"S": CLAIMED}} | {f":{k}": {"S": v} for k, v in extra.items()}
+    def _is_ours(self, error: Exception, phase: str) -> bool:
+        """Whether a failed condition found this lock's own earlier write, as a retried call does."""
+        old = error.response.get("Item", {})  # type: ignore[attr-defined]
+        return old.get("owner") == _s(self.owner) and old.get("phase") == _s(phase)
 
     def claim(self) -> bool:
         """False when another live claim, a grant or a finished decision holds the request. Raises when DynamoDB fails."""
         now = int(time.time())
-        stale = now - config.get_config().lambda_timeout - STALE_MARGIN_SECONDS
+        stale = now - max(config.get_config().lambda_timeout + STALE_MARGIN_SECONDS, MIN_STALE_SECONDS)
         item = self.key | {
-            "phase": {"S": CLAIMED},
-            "owner": {"S": self.owner},
+            "phase": _s(CLAIMED),
+            "owner": _s(self.owner),
             "taken_at": {"N": str(now)},
             "expires_at": {"N": str(now + TTL_SECONDS)},
         }
         try:
-            _conditional(
-                dynamodb.put_item,
-                CLAIMABLE,
-                self._values() | {":stale": {"N": str(stale)}},
+            dynamodb.put_item(
+                TableName=config.get_config().requester_table_name,
                 Item=item,
+                ConditionExpression=CLAIMABLE,
+                ExpressionAttributeNames={"#phase": "phase", "#taken_at": "taken_at"},
+                ExpressionAttributeValues={":claimed": _s(CLAIMED), ":stale": {"N": str(stale)}},
                 ReturnValuesOnConditionCheckFailure="ALL_OLD",
             )
         except Exception as e:
-            if _is_condition_failure(e):
+            if not lazy_runner._is_condition_failure(e):
+                # A timed-out write may still have landed; give it back so a retry is not refused.
+                self._give_back()
+                raise
+            if not self._is_ours(e, CLAIMED):
                 held_in = e.response.get("Item", {}).get("phase", {}).get("S")  # type: ignore[attr-defined]
                 logger.info("Another click holds this request", extra=self.where | {"held_in": held_in})
                 return False
-            # A timed-out write may still have landed; give it back so a retry is not refused.
-            self._give_back()
-            raise
         self.phase = CLAIMED
         return True
 
     def start_granting(self) -> None:
-        """Raises when DynamoDB fails or the claim is gone; the caller's release() then runs."""
-        _conditional(dynamodb.update_item, OWNED_CLAIM, self._values(phase=GRANTING), Key=self.key, UpdateExpression="SET #phase = :phase")
+        """Raises LockLost when another click took the request, or the DynamoDB error; the caller's end() then runs."""
+        try:
+            dynamodb.update_item(
+                TableName=config.get_config().requester_table_name,
+                Key=self.key,
+                ConditionExpression=OWNED_CLAIM,
+                UpdateExpression=SET_PHASE,
+                ExpressionAttributeNames={"#owner": "owner", "#phase": "phase"},
+                ExpressionAttributeValues={":owner": _s(self.owner), ":claimed": _s(CLAIMED), ":phase": _s(GRANTING)},
+                ReturnValuesOnConditionCheckFailure="ALL_OLD",
+            )
+        except Exception as e:
+            if not lazy_runner._is_condition_failure(e):
+                raise
+            if not self._is_ours(e, GRANTING):
+                raise LockLost(f"the lock is held in {e.response.get('Item', {}).get('phase', {}).get('S')}") from e  # type: ignore[attr-defined]
         self.phase = GRANTING
 
     def finish(self) -> None:
-        """Best effort: a request left in granting is closed to other clicks all the same."""
+        """Best effort, tried twice: a request left in granting is closed to other clicks all the same."""
         self.phase = DONE
-        try:
-            _conditional(dynamodb.update_item, OWNED, self._values(phase=DONE), Key=self.key, UpdateExpression="SET #phase = :phase")
-        except Exception as e:
-            logger.exception(f"Could not mark a decided request done: {e}", extra=self.where)
+        for attempt in (1, 2):
+            try:
+                dynamodb.update_item(
+                    TableName=config.get_config().requester_table_name,
+                    Key=self.key,
+                    ConditionExpression=OWNED,
+                    UpdateExpression=SET_PHASE,
+                    ExpressionAttributeNames={"#owner": "owner", "#phase": "phase"},
+                    ExpressionAttributeValues={":owner": _s(self.owner), ":phase": _s(DONE)},
+                )
+                return
+            except Exception as e:
+                logger.exception(f"Could not mark a decided request done (attempt {attempt} of 2): {e}", extra=self.where)
+
+    def end(self) -> None:
+        """An Approve's end: done once its grant started, else the claim goes back."""
+        if self.phase == GRANTING:
+            self.finish()
+        else:
+            self.release()
 
     def release(self) -> None:
         if self.phase == CLAIMED:
@@ -106,11 +134,17 @@ class Lock:
             self._give_back()
 
     def _give_back(self) -> None:
-        """Best effort: a claim left behind turns stale after the Lambda timeout plus a minute."""
+        """Best effort: a claim left behind turns stale after MIN_STALE_SECONDS at the earliest."""
         try:
-            _conditional(dynamodb.delete_item, OWNED_CLAIM, self._values(), Key=self.key)
+            dynamodb.delete_item(
+                TableName=config.get_config().requester_table_name,
+                Key=self.key,
+                ConditionExpression=OWNED_CLAIM,
+                ExpressionAttributeNames={"#owner": "owner", "#phase": "phase"},
+                ExpressionAttributeValues={":owner": _s(self.owner), ":claimed": _s(CLAIMED)},
+            )
         except Exception as e:
-            if not _is_condition_failure(e):
+            if not lazy_runner._is_condition_failure(e):
                 logger.exception(f"Could not release a click's claim: {e}", extra=self.where)
 
 

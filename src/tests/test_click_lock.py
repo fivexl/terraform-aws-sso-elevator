@@ -30,7 +30,7 @@ def _age(lock_module, seconds: int) -> None:
 
 
 def _stale_age(lock_module) -> int:  # noqa: ANN001
-    return lock_module.config.get_config().lambda_timeout + lock_module.STALE_MARGIN_SECONDS + 1
+    return max(lock_module.config.get_config().lambda_timeout + lock_module.STALE_MARGIN_SECONDS, lock_module.MIN_STALE_SECONDS) + 1
 
 
 def test_first_claim_wins_and_a_second_loses(lock_module):
@@ -53,6 +53,18 @@ def test_a_stale_claim_is_taken_over(lock_module):
 
     crashed.release()  # the old owner, should it come back, gives back nothing
     assert lock_module.dynamodb.items[KEY]["owner"]["S"] == taker.owner
+
+
+def test_a_claim_is_never_stale_before_queued_clicks_expire(lock_module):
+    """Lambda drops an event after 240 s, so an Approve queued behind a Discard whose done write
+    failed cannot take that Discard's claim over, however short the Lambda timeout."""
+    lock_module.Lock("C1", "1.5").claim()
+    short = lock_module.config.get_config().model_copy(update={"lambda_timeout": 120})
+    with patch.object(lock_module.config, "get_config", return_value=short):
+        _age(lock_module, 240)
+        assert lock_module.Lock("C1", "1.5").claim() is False
+        _age(lock_module, lock_module.MIN_STALE_SECONDS + 1)
+        assert lock_module.Lock("C1", "1.5").claim() is True
 
 
 @pytest.mark.parametrize("finished", [False, True], ids=["granting", "done"])
@@ -85,8 +97,30 @@ def test_start_granting_fails_once_the_claim_was_taken_over(lock_module):
     slow.claim()
     _age(lock_module, _stale_age(lock_module))
     lock_module.Lock("C1", "1.5").claim()
-    with pytest.raises(botocore.exceptions.ClientError):
+    with pytest.raises(lock_module.LockLost):
         slow.start_granting()
+    slow.end()  # gives back nothing: the claim is the taker's
+    assert lock_module.dynamodb.items[KEY]["phase"]["S"] == "claimed"
+
+
+@pytest.mark.parametrize("operation", ["PutItem", "UpdateItem"])
+def test_a_retried_write_that_already_landed_still_counts(lock_module, operation):
+    """botocore resends a write whose response was lost; the resend fails its condition on the
+    lock's own first write, which must not make the only clicker lose to itself."""
+    lock = lock_module.Lock("C1", "1.5")
+    lock_module.dynamodb.lose_response_of = operation
+    assert lock.claim() is True
+    lock.start_granting()
+    assert lock_module.dynamodb.lose_response_of is None  # the retry ran
+    lock.end()
+    assert lock_module.dynamodb.items[KEY]["phase"]["S"] == "done"
+
+
+def test_end_gives_back_a_claim_that_never_started_granting(lock_module):
+    lock = lock_module.Lock("C1", "1.5")
+    lock.claim()
+    lock.end()
+    assert lock_module.dynamodb.items == {}
 
 
 def test_a_claim_with_an_unknown_outcome_is_given_back(lock_module):
@@ -104,16 +138,54 @@ def test_a_claim_with_an_unknown_outcome_is_given_back(lock_module):
     assert lock_module.Lock("C1", "1.5").claim() is True
 
 
+def _fail_updates(lock_module, times: int) -> None:  # noqa: ANN001
+    failures = iter(range(times))
+
+    def _before_write(operation: str, _key: str) -> None:
+        if operation == "UpdateItem" and next(failures, None) is not None:
+            raise botocore.exceptions.EndpointConnectionError(endpoint_url="https://dynamodb")
+
+    lock_module.dynamodb.before_write = _before_write
+
+
+def test_finish_is_tried_twice(lock_module):
+    lock = lock_module.Lock("C1", "1.5")
+    lock.claim()
+    _fail_updates(lock_module, 1)
+    lock.finish()
+    assert lock_module.dynamodb.items[KEY]["phase"]["S"] == "done"
+
+
 def test_finish_failure_is_logged_not_raised(lock_module):
     lock = lock_module.Lock("C1", "1.5")
     lock.claim()
-    lock_module.dynamodb.before_write = MagicMock(side_effect=botocore.exceptions.EndpointConnectionError(endpoint_url="x"))
+    _fail_updates(lock_module, 2)
     with patch.object(lock_module.logger, "exception") as log:
         lock.finish()
-    log.assert_called_once()
+    assert log.call_count == 2  # noqa: PLR2004
     lock.release()  # decided: never given back
-    lock_module.dynamodb.before_write = None
     assert lock_module.dynamodb.items[KEY]["phase"]["S"] == "claimed"
+
+
+@pytest.mark.parametrize(
+    ("names", "values"),
+    [
+        ({}, {":vv": {"S": "x"}}),
+        ({"#ab": "ab"}, {}),
+        ({"#ab": "ab", "#a": "a"}, {":vv": {"S": "x"}}),
+        ({"#ab": "ab"}, {":vv": {"S": "x"}, ":v": {"S": "y"}}),
+    ],
+    ids=["empty names", "empty values", "unused name inside a used one", "unused value inside a used one"],
+)
+def test_the_fake_table_rejects_what_dynamodb_rejects(names, values):
+    with pytest.raises(botocore.exceptions.ClientError, match="ValidationException"):
+        FakeTable().put_item(
+            TableName="t",
+            Item={"pk": {"S": "k"}},
+            ConditionExpression="attribute_not_exists(pk) OR #ab = :vv",
+            ExpressionAttributeNames=names,
+            ExpressionAttributeValues=values,
+        )
 
 
 def test_claim_tells_the_loser_it_was_already_decided(lock_module):

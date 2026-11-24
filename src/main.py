@@ -808,36 +808,36 @@ def handle_button_click(body: dict, client: WebClient, context: BoltContext) -> 
     if lock is None:
         return None
     decided_by = slack_helpers.approved_by(approver.id)
+    result, grant_error = None, None
     try:
         slack_helpers.update_request_message(
             client, payload.channel_id, payload.thread_ts, card, slack_helpers.RequestState.processing(decided_by)
         )
-        # Right before the grant's first step: from here on no other click may take the request.
-        lock.start_granting()
+        try:
+            result = access_control.execute_decision(
+                decision=decision,
+                permission_set_name=request.permission_set_name,
+                account_id=request.account_id,
+                permission_duration=request.permission_duration,
+                approver=approver,
+                requester=requester,
+                reason=request.reason,
+                request_source=request.request_source,
+                verified_arn=request.verified_arn,
+                verified_user_id=request.verified_user_id,
+                channel_id=payload.channel_id,
+                message_ts=payload.thread_ts,
+                start_granting=lock.start_granting,
+            )
+        except click_lock.LockLost as e:
+            # The click that took the request over owns its card.
+            logger.warning(f"Another click took this request before the grant: {e}")
+            return None
+        except Exception as e:  # noqa: BLE001
+            grant_error = e
+            logger.exception(f"execute_decision failed: {e}", extra={"decision": decision.dict()})
     finally:
-        lock.release()
-
-    result, grant_error = None, None
-    try:
-        result = access_control.execute_decision(
-            decision=decision,
-            permission_set_name=request.permission_set_name,
-            account_id=request.account_id,
-            permission_duration=request.permission_duration,
-            approver=approver,
-            requester=requester,
-            reason=request.reason,
-            request_source=request.request_source,
-            verified_arn=request.verified_arn,
-            verified_user_id=request.verified_user_id,
-            channel_id=payload.channel_id,
-            message_ts=payload.thread_ts,
-        )
-    except Exception as e:  # noqa: BLE001
-        grant_error = e
-        logger.exception(f"execute_decision failed: {e}", extra={"decision": decision.dict()})
-    finally:
-        lock.finish()
+        lock.end()
 
     slack_helpers.report_grant_outcome(
         client,
@@ -950,6 +950,7 @@ def process_access_request(
             verified_user_id=request.verified_user_id,
             channel_id=cfg.slack_channel_id,
             message_ts=ts,
+            start_granting=None,  # no click, so no lock
         )
     except Exception as e:  # noqa: BLE001
         grant_error = e

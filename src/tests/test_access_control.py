@@ -46,6 +46,7 @@ def execute_decision_info():
         "verified_user_id": "NA",
         "channel_id": "C123",
         "message_ts": "123.456",
+        "start_granting": None,
     }
 
 
@@ -1360,7 +1361,7 @@ TERMINAL_DENIAL_REASONS = [DecisionReason.NoStatements, DecisionReason.NoApprove
 GROUP = entities.aws.SSOGroup(name="TestGroup", id="g-1234", description="test", identity_store_id="d-1234")
 
 
-def _execute_group(decision):
+def _execute_group(decision, start_granting=None):  # noqa: ANN001, ANN202
     return access_control.execute_decision_on_group_request(
         decision=decision,
         group=GROUP,
@@ -1371,6 +1372,7 @@ def _execute_group(decision):
         identity_store_id="d-1234",
         channel_id="C123",
         message_ts="123.456",
+        start_granting=start_granting,
     )
 
 
@@ -1496,9 +1498,15 @@ def grant_path(request, execute_decision_info):
     decision = AccessRequestDecision(grant=True, reason=DecisionReason.SelfApproval, based_on_statements=frozenset())
     if request.param == "account":
         mocks = request.getfixturevalue("account_grant_mocks")
-        return SimpleNamespace(kind="account", run=lambda: execute_decision(decision=decision, **execute_decision_info), **mocks)
+        return SimpleNamespace(
+            kind="account",
+            run=lambda start_granting=None: execute_decision(
+                decision=decision, **execute_decision_info | {"start_granting": start_granting}
+            ),
+            **mocks,
+        )
     mocks = request.getfixturevalue("group_grant_mocks")
-    return SimpleNamespace(kind="group", run=lambda: _execute_group(decision), **mocks)
+    return SimpleNamespace(kind="group", run=lambda start_granting=None: _execute_group(decision, start_granting), **mocks)
 
 
 def _entries(log_operation: MagicMock) -> list:
@@ -1537,6 +1545,24 @@ def test_a_failed_revoke_schedule_grants_nothing(grant_path):
     grant_path.grant.assert_not_called()
     (entry,) = _entries(grant_path.log_operation)
     assert (entry.operation_type, entry.error_message) == ("incomplete", "scheduler throttled")
+
+
+def test_the_click_lock_starts_granting_just_before_the_revoke_is_scheduled(grant_path):
+    calls = MagicMock()
+    for name in ("get_user_principal_id_by_email", "create_revoke_schedule", "grant"):
+        calls.attach_mock(getattr(grant_path, name), name)
+
+    grant_path.run(calls.start_granting)
+
+    assert [c[0] for c in calls.mock_calls] == ["get_user_principal_id_by_email", "start_granting", "create_revoke_schedule", "grant"]
+
+
+def test_a_lost_click_lock_schedules_and_grants_nothing(grant_path):
+    with pytest.raises(RuntimeError, match="lock lost"):
+        grant_path.run(MagicMock(side_effect=RuntimeError("lock lost")))
+
+    grant_path.create_revoke_schedule.assert_not_called()
+    grant_path.grant.assert_not_called()
 
 
 def test_a_confirmed_refusal_deletes_only_the_new_schedule(grant_path):
