@@ -88,14 +88,14 @@ app = App(
     authorize=authorize_with_current_token,
     request_verification_enabled=False,
     before_authorize=verify_slack_signature,
-    # Logger removed to avoid pickle errors with lazy listeners in Lambda
-    # Slack Bolt will use its own default logger instead
 )
 
 lazy = lazy_runner.StoredLazyRunner(
-    dynamodb=session.client("dynamodb", config=lazy_runner.BOTO_CONFIG),
-    lambda_client=session.client("lambda", config=lazy_runner.BOTO_CONFIG),
+    dynamodb=session.client("dynamodb", config=lazy_runner.ACK_BOTO_CONFIG),
+    deferred_dynamodb=session.client("dynamodb", config=lazy_runner.DEFERRED_BOTO_CONFIG),
+    lambda_client=session.client("lambda", config=lazy_runner.ACK_BOTO_CONFIG),
     table_name=cfg.requester_table_name,
+    function_name=f"{cfg.requester_function_name}:{cfg.requester_alias_name}",
     signing_secret=lambda: slack_auth.signing_secret,
 )
 
@@ -180,6 +180,9 @@ def lambda_handler(event: str, context):  # noqa: ANN001, ANN201
     sso.start_deadline(context)
     if "lazy_ref" in event:
         return lazy_runner.run_deferred(app, lazy, event)
+    if lazy_runner.carries_deferred_marker(event):
+        logger.warning("Refused a Slack-route request carrying the deferred marker: a stored body replayed")
+        return {"statusCode": 401, "body": json.dumps({"error": "invalid request"})}
     slack_handler = lazy_runner.SlackHandler(app=app, runner=lazy)
     return slack_handler.handle(event, context)
 

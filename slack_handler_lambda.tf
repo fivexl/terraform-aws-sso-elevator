@@ -71,6 +71,8 @@ module "access_requester_slack_handler" {
       CONFIG_S3_KEY                               = "config/approval-config.json"
       CACHE_ENABLED                               = var.cache_enabled
       REQUESTER_TABLE_NAME                        = aws_dynamodb_table.requester.name
+      REQUESTER_FUNCTION_NAME                     = var.requester_lambda_name
+      REQUESTER_ALIAS_NAME                        = local.requester_alias_name
       # "" when unset, not a real null -- Lambda environment variables can't
       # carry one. src/config.py's config_bucket_kms_key_arn field uses the
       # same empty-string sentinel already established for
@@ -134,8 +136,8 @@ resource "aws_lambda_permission" "api_gateway" {
   source_arn    = each.value
 }
 
-# Bolt lazy listeners re-invoke the alias asynchronously; a retry would repeat their Slack posts
-# and grants. Standalone because the module applies maximum_retry_attempts only with
+# Deferred Slack runs re-invoke the alias asynchronously. No retries: a retry would only find its
+# item gone. Standalone because the module applies maximum_retry_attempts only with
 # create_async_event_config, and the alias submodule's async config can't target only the alias.
 # Events older than 4 minutes are dropped: their stored request would fail Slack's 5-minute window.
 resource "aws_lambda_function_event_invoke_config" "access_requester_live" {
@@ -181,7 +183,6 @@ data "aws_iam_policy_document" "slack_handler" {
     actions = [
       "dynamodb:PutItem",
       "dynamodb:DeleteItem",
-      "dynamodb:UpdateItem",
     ]
     resources = [aws_dynamodb_table.requester.arn]
   }

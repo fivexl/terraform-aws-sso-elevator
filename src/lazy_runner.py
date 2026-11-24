@@ -13,6 +13,7 @@ import botocore.config
 from botocore.exceptions import ClientError
 from slack_bolt import App, BoltRequest
 from slack_bolt.adapter.aws_lambda import SlackRequestHandler
+from slack_bolt.adapter.aws_lambda.handler import to_bolt_request
 from slack_bolt.lazy_listener import LazyListenerRunner
 from slack_sdk import WebClient
 from slack_sdk.signature import SignatureVerifier
@@ -21,13 +22,18 @@ import config
 
 logger = config.get_logger(service="lazy_runner")
 
-# Storing and invoking run before Slack's 3 s ack, so they fail fast rather than make it late.
-BOTO_CONFIG = botocore.config.Config(connect_timeout=1, read_timeout=1, retries={"total_max_attempts": 2})
-SLACK_TIMEOUT_SECONDS = 1
+# Storing, invoking and the "try again" message all run before Slack's 3 s ack: one short attempt each.
+ACK_BOTO_CONFIG = botocore.config.Config(connect_timeout=0.5, read_timeout=0.5, retries={"total_max_attempts": 1})
+SLACK_TIMEOUT_SECONDS = 0.5
+# One attempt: a retried DeleteItem after a lost response would find the item gone and drop the run
+# silently. Raising instead sends the reference to the dead-letter topic.
+DEFERRED_BOTO_CONFIG = botocore.config.Config(connect_timeout=2, read_timeout=5, retries={"total_max_attempts": 1})
 
 REFERENCE_SOURCE = "sso-elevator/requester-lazy-ref"
 LAZY_REF = re.compile(r"lazy#[0-9a-f]{32}")
 SECRET_FIELDS = ("token", "response_url", "response_urls")
+# Signed into every stored body. Slack never sends it, so a stored body replayed to the public route is refused.
+DEFERRED_MARKER = "sso_elevator_deferred"
 ITEM_TTL_SECONDS = 3600
 
 CLICK_FAILED = "Could not process your click right now, please try again"
@@ -46,19 +52,43 @@ def _where(ref: str, listener: str | None, body: dict) -> dict:
     }
 
 
+def _is_condition_failure(error: Exception) -> bool:
+    return isinstance(error, ClientError) and error.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException"
+
+
+def carries_deferred_marker(event: dict) -> bool:
+    """Whether an API Gateway event's body, parsed as Bolt parses it, is one of our stored bodies.
+    An event Bolt cannot parse either is left for Bolt to refuse."""
+    try:
+        body = to_bolt_request(event).body
+    except Exception:
+        return False
+    return isinstance(body, dict) and DEFERRED_MARKER in body
+
+
 class StoredLazyRunner(LazyListenerRunner):
     """Stores the verified body, minus Slack's secrets and re-signed with our signing secret, then
     invokes the Lambda with only a reference to it. run_deferred runs it."""
 
-    def __init__(self, dynamodb: Any, lambda_client: Any, table_name: str, signing_secret: Callable[[], str]) -> None:  # noqa: ANN401
+    def __init__(  # noqa: PLR0913
+        self,
+        dynamodb: Any,  # noqa: ANN401
+        deferred_dynamodb: Any,  # noqa: ANN401
+        lambda_client: Any,  # noqa: ANN401
+        table_name: str,
+        function_name: str,
+        signing_secret: Callable[[], str],
+    ) -> None:
         self.dynamodb = dynamodb
+        self.deferred_dynamodb = deferred_dynamodb
         self.lambda_client = lambda_client
+        self.function_name = function_name
         self.table_name = table_name
         self.signing_secret = signing_secret
         self.logger = logger
 
     def start(self, function: Callable[..., None], request: BoltRequest) -> None:  # noqa: ARG002
-        body = {k: v for k, v in request.body.items() if k not in SECRET_FIELDS}
+        body = {k: v for k, v in request.body.items() if k not in SECRET_FIELDS} | {DEFERRED_MARKER: True}
         raw_body = json.dumps(body)
         timestamp = str(int(time.time()))
         ref = f"lazy#{secrets.token_hex(16)}"
@@ -112,11 +142,15 @@ class StoredLazyRunner(LazyListenerRunner):
             self._tell_user(request, where, MAYBE_LOST)
 
     def warm(self) -> None:
-        """Opens the DynamoDB connection after a SnapStart restore, best effort, so the first click doesn't pay for it."""
+        """Opens the ack path's connections after a SnapStart restore, best effort, so the first click doesn't pay for them."""
         try:
             self.dynamodb.delete_item(TableName=self.table_name, Key={"pk": {"S": "warmup"}})
         except Exception as e:
             logger.exception(f"Could not warm the DynamoDB client: {e}")
+        try:
+            self.lambda_client.invoke(FunctionName=self.function_name, InvocationType="DryRun")
+        except Exception as e:
+            logger.exception(f"Could not warm the Lambda client: {e}")
 
     def _delete(self, ref: str, where: dict) -> None:
         try:
@@ -126,7 +160,7 @@ class StoredLazyRunner(LazyListenerRunner):
 
     def _tell_user(self, request: BoltRequest, where: dict, text: str) -> None:
         """Ephemeral for a button click, whose buttons stay live; a DM for a shortcut or a form."""
-        client = WebClient(token=request.context.bot_token, timeout=SLACK_TIMEOUT_SECONDS)
+        client = WebClient(token=request.context.bot_token, timeout=SLACK_TIMEOUT_SECONDS, retry_handlers=[])
         try:
             if request.body.get("type") == "block_actions" and where["channel_id"]:
                 client.chat_postEphemeral(channel=where["channel_id"], user=where["slack_user_id"], text=text)
@@ -153,15 +187,15 @@ def run_deferred(app: App, runner: StoredLazyRunner, event: dict) -> dict:
         return {"statusCode": 400}
     where = {"key_suffix": ref[-8:], "listener": event.get("listener")}
     try:
-        item = runner.dynamodb.delete_item(
+        item = runner.deferred_dynamodb.delete_item(
             TableName=runner.table_name,
             Key={"pk": {"S": ref}},
             ConditionExpression="kind = :lazy",
             ExpressionAttributeValues={":lazy": {"S": "lazy"}},
             ReturnValues="ALL_OLD",
         )["Attributes"]
-    except ClientError as e:
-        if e.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+    except Exception as e:
+        if _is_condition_failure(e):
             logger.info("Dropped a deferred run whose item is gone: it already ran, expired or never existed", extra=where)
             return {"statusCode": 200}
         logger.exception(f"Could not load a deferred run: {e}", extra=where)
@@ -169,6 +203,9 @@ def run_deferred(app: App, runner: StoredLazyRunner, event: dict) -> dict:
     # Without a function name Bolt would start every lazy listener again instead of running one.
     if not item["function"]["S"]:
         logger.warning("Dropped a deferred run without a function name", extra=where)
+        return {"statusCode": 400}
+    if json.loads(item["body"]["S"]).get(DEFERRED_MARKER) is not True:
+        logger.warning("Dropped a deferred run whose body lacks the deferred marker", extra=where)
         return {"statusCode": 400}
     request = BoltRequest(
         body=item["body"]["S"],
@@ -180,4 +217,7 @@ def run_deferred(app: App, runner: StoredLazyRunner, event: dict) -> dict:
             "x-slack-bolt-lazy-function-name": item["function"]["S"],
         },
     )
-    return {"statusCode": app.dispatch(request).status}
+    status = app.dispatch(request).status
+    if status != 200:  # noqa: PLR2004
+        logger.warning(f"Deferred run was refused with status {status}, such as a stale or edited item", extra=where)
+    return {"statusCode": status}

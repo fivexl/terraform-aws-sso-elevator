@@ -56,14 +56,17 @@ Known weaknesses we chose not to fix, and why. Report anything not listed here a
 
 ### Async Retries Are Off Only for Function Errors
 
-- **What.** The `live` alias has `maximum_retry_attempts = 0`, so Lambda does not retry a Slack
-  lazy listener (approve, deny) after a function error. Lambda still redelivers an async event
-  after throttling or a Lambda system error, which can repeat its Slack posts or grant.
-- **Why accepted.** Lambda offers no setting that turns off those redeliveries.
-- **Mitigation.** A lazy listener's run deletes its stored item before it starts, so a
-  redelivered event finds nothing and does nothing
-  ([deferred Slack runs](architecture.md#deferred-slack-runs)). Watch the function's `Throttles`
-  metric.
+- **What.** A deferred Slack run (Approve, Discard, a form submission) takes its stored item by
+  deleting it before it starts. A run that fails after that is lost: its reference message
+  reaches the dead-letter topic, and the user has to click or submit again. The `live` alias has
+  `maximum_retry_attempts = 0`, because a retry would only find its item gone.
+- **Why accepted.** Keeping the item until the run finishes would let a redelivered event run
+  the same click twice, repeating its Slack posts or grant. Asking the user to click again is
+  the safer failure.
+- **Mitigation.** With `aws_sns_topic_subscription_email` set, the dead-letter message names the
+  listener and the Slack user ([dead-letter messages](architecture.md#dead-letter-messages)).
+  Lambda's own redeliveries, after throttling or a Lambda system error, find the item gone and
+  do nothing.
 
 ### The 5.0.0 Upgrade Has Downtime
 

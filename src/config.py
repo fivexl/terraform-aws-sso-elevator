@@ -193,7 +193,8 @@ class Config(BaseSettings):
     # route is disabled and main.py rejects every CLI event. Public, not a secret.
     cli_expected_api_id: str = ""
 
-    # The requester whose old versions the revoker's nightly run deletes. "" disables pruning.
+    # The requester and its alias: the revoker's nightly run deletes its old versions ("" disables
+    # pruning), and the requester warms its own async invoke of the alias after a SnapStart restore.
     requester_function_name: str = ""
     requester_alias_name: str = ""
 
@@ -201,7 +202,6 @@ class Config(BaseSettings):
     requester_table_name: str = ""
 
     log_level: str = "INFO"
-    slack_app_log_level: str = "INFO"
     statements: frozenset[Statement]
     group_statements: frozenset[GroupStatement]
 

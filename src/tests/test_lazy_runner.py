@@ -4,6 +4,7 @@ run still has to pass verify_slack_signature. Every request goes through main.la
 import hashlib
 import hmac
 import json
+import socket
 import sys
 import time
 from types import SimpleNamespace
@@ -11,7 +12,9 @@ from unittest.mock import MagicMock, patch
 from urllib.parse import urlencode
 
 import botocore.exceptions
+import botocore.session
 import pytest
+from slack_sdk import WebClient
 
 import lazy_runner
 
@@ -101,11 +104,9 @@ class FakeTable:
 
     def __init__(self) -> None:
         self.items: dict[str, dict] = {}
-        self.put_latency = self.put_error = None
+        self.put_error = None
 
     def put_item(self, TableName, Item):  # noqa: N803, ARG002, ANN001, ANN201
-        if self.put_latency:
-            time.sleep(self.put_latency)
         if self.put_error:
             raise self.put_error
         self.items[Item["pk"]["S"]] = Item
@@ -140,7 +141,7 @@ def env(monkeypatch):
         import main
 
         table, lambda_client, calls = FakeTable(), MagicMock(), []
-        main.lazy.dynamodb, main.lazy.lambda_client = table, lambda_client
+        main.lazy.dynamodb, main.lazy.deferred_dynamodb, main.lazy.lambda_client = table, table, lambda_client
         lazy_listeners = [listener for listener in main.app._listeners if listener.lazy_functions]
         names = []
         for index, listener in enumerate(lazy_listeners):
@@ -189,7 +190,7 @@ def test_each_lazy_listener_runs_from_a_secret_free_item(env, index):
     assert reference == expected
 
     assert env.main.lambda_handler(reference, CONTEXT) == {"statusCode": 200}
-    clean = {k: v for k, v in payload.items() if k not in ("response_url", "response_urls")}
+    clean = {k: v for k, v in payload.items() if k not in ("response_url", "response_urls")} | {lazy_runner.DEFERRED_MARKER: True}
     assert env.calls == [(index, LAZY_LISTENERS[index], clean)]
     assert env.table.items == {}
     assert env.lambda_client.invoke.call_count == 1  # the deferred run started nothing
@@ -242,13 +243,97 @@ def test_tampered_or_stale_item_fails_verification(env, tamper):
     env.main.lambda_handler(_slack_event(_button("approve"), timestamp=int(time.time())), CONTEXT)
     (item,) = env.table.items.values()
     tamper(item)
-    assert env.main.lambda_handler(_reference(env), CONTEXT) == {"statusCode": 401}
+    with patch.object(lazy_runner.logger, "warning") as warning:
+        assert env.main.lambda_handler(_reference(env), CONTEXT) == {"statusCode": 401}
+    assert env.calls == []
+    assert "status 401" in warning.call_args.args[0]
+
+
+def _signed_item(env: SimpleNamespace, body: dict) -> dict:
+    """Store body as the runner would, signed with the signing secret but without adding the marker."""
+    raw_body, timestamp = json.dumps(body), str(int(time.time()))
+    ref = "lazy#" + "1" * 32
+    signature = "v0=" + hmac.new(SIGNING_SECRET.encode(), f"v0:{timestamp}:{raw_body}".encode(), hashlib.sha256).hexdigest()
+    env.table.items[ref] = {
+        "pk": {"S": ref},
+        "kind": {"S": "lazy"},
+        "body": {"S": raw_body},
+        "function": {"S": "handle_button_click"},
+        "signature": {"S": signature},
+        "timestamp": {"S": timestamp},
+    }
+    return {"lazy_ref": ref, "listener": "handle_button_click"}
+
+
+def test_deferred_run_requires_the_marker(env):
+    clean = {k: v for k, v in _button("approve").items() if k != "response_url"}
+    assert env.main.lambda_handler(_signed_item(env, clean), CONTEXT) == {"statusCode": 400}
     assert env.calls == []
 
 
-def test_deferred_run_raises_when_dynamodb_fails(env):
-    env.table.delete_item = MagicMock(side_effect=botocore.exceptions.ClientError({"Error": {"Code": "InternalServerError"}}, "DeleteItem"))
-    with pytest.raises(botocore.exceptions.ClientError):
+def _replay(item: dict) -> dict:
+    """A stored item sent to the public Slack route, as someone who can read the table could."""
+    headers = {
+        "Content-Type": "application/json",
+        "X-Slack-Request-Timestamp": item["timestamp"]["S"],
+        "X-Slack-Signature": item["signature"]["S"],
+    }
+    return {
+        "resource": "/access-requester",
+        "path": "/access-requester",
+        "httpMethod": "POST",
+        "headers": headers,
+        "multiValueHeaders": {k: [v] for k, v in headers.items()},
+        "requestContext": {"httpMethod": "POST", "resourcePath": "/access-requester", "stage": "default"},
+        "body": item["body"]["S"],
+        "isBase64Encoded": False,
+    }
+
+
+def test_stored_item_replayed_to_the_slack_route_is_refused(env):
+    env.main.lambda_handler(_slack_event(_button("approve"), timestamp=int(time.time())), CONTEXT)
+    (item,) = env.table.items.values()
+    env.lambda_client.invoke.reset_mock()
+    with patch.object(env.main.logger, "warning") as warning:
+        assert env.main.lambda_handler(_replay(item), CONTEXT)["statusCode"] == 401  # noqa: PLR2004
+    warning.assert_called_once()
+    assert env.calls == []
+    assert len(env.table.items) == 1
+    env.lambda_client.invoke.assert_not_called()
+
+
+def test_slack_signed_request_carrying_the_marker_is_refused(env):
+    event = _slack_event(_button("approve") | {lazy_runner.DEFERRED_MARKER: True}, timestamp=int(time.time()))
+    assert env.main.lambda_handler(event, CONTEXT)["statusCode"] == 401  # noqa: PLR2004
+    assert env.table.items == {}
+    env.lambda_client.invoke.assert_not_called()
+
+
+@pytest.mark.parametrize("index", range(len(PAYLOADS)))
+def test_real_slack_payloads_do_not_carry_the_marker(index):
+    assert not lazy_runner.carries_deferred_marker(_slack_event(PAYLOADS[index], timestamp=int(time.time())))
+
+
+def test_marker_text_typed_into_a_form_is_not_the_marker(env):
+    view = _view("request_for__account_access_submitted")
+    view["view"]["state"]["values"] = {"reason": {"text": {"type": "plain_text_input", "value": lazy_runner.DEFERRED_MARKER}}}
+    assert env.main.lambda_handler(_slack_event(view, timestamp=int(time.time())), CONTEXT)["statusCode"] == 200  # noqa: PLR2004
+    assert len(env.table.items) == 1
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        botocore.exceptions.ClientError({"Error": {"Code": "InternalServerError"}}, "DeleteItem"),
+        botocore.exceptions.ReadTimeoutError(endpoint_url="https://dynamodb"),
+    ],
+    ids=["5xx", "lost-response"],
+)
+def test_deferred_run_raises_when_dynamodb_fails(env, error):
+    """Raising sends the reference to the dead-letter topic; a retry would have found the item gone."""
+    env.main.lazy.deferred_dynamodb = MagicMock()
+    env.main.lazy.deferred_dynamodb.delete_item.side_effect = error
+    with pytest.raises(type(error)):
         env.main.lambda_handler({"lazy_ref": "lazy#" + "0" * 32}, CONTEXT)
 
 
@@ -304,39 +389,51 @@ def test_invoke_with_unknown_outcome_keeps_the_item(env, error):
 
 
 def test_ack_path_clients_fail_fast(env):
-    for service in ("dynamodb", "lambda"):
-        assert ((service,), {"config": lazy_runner.BOTO_CONFIG}) in env.main.session.client.call_args_list
-    assert (lazy_runner.BOTO_CONFIG.connect_timeout, lazy_runner.BOTO_CONFIG.read_timeout) == (1, 1)
-    assert lazy_runner.BOTO_CONFIG.retries == {"total_max_attempts": 2}
+    client_configs = [call.kwargs.get("config") for call in env.main.session.client.call_args_list]
+    assert client_configs.count(lazy_runner.ACK_BOTO_CONFIG) == 2  # noqa: PLR2004 -- DynamoDB and Lambda
+    assert lazy_runner.DEFERRED_BOTO_CONFIG in client_configs
+    ack, deferred = lazy_runner.ACK_BOTO_CONFIG, lazy_runner.DEFERRED_BOTO_CONFIG
+    assert (ack.connect_timeout, ack.read_timeout, ack.retries) == (0.5, 0.5, {"total_max_attempts": 1})
+    assert (deferred.read_timeout, deferred.retries) == (5, {"total_max_attempts": 1})
     lazy_runner.WebClient.reset_mock()
     env.table.put_error = STORE_ERROR
     env.main.lambda_handler(_slack_event(_button("approve"), timestamp=int(time.time())), CONTEXT)
-    lazy_runner.WebClient.assert_called_once_with(token="xoxb-test", timeout=lazy_runner.SLACK_TIMEOUT_SECONDS)
+    lazy_runner.WebClient.assert_called_once_with(token="xoxb-test", timeout=0.5, retry_handlers=[])
 
 
-def _sleep_then(seconds: float, error: Exception | None = None):  # noqa: ANN202
-    def call(*_args, **_kwargs) -> None:
-        time.sleep(seconds)
-        if error:
-            raise error
+@pytest.fixture
+def silent_endpoint():
+    """A local socket that accepts connections and never answers."""
+    with socket.socket() as server:
+        server.bind(("127.0.0.1", 0))
+        server.listen(16)
+        yield f"http://127.0.0.1:{server.getsockname()[1]}"
 
-    return call
+
+def _real_client(service: str, endpoint: str):  # noqa: ANN202
+    return botocore.session.get_session().create_client(
+        service,
+        region_name="us-east-1",
+        endpoint_url=endpoint,
+        aws_access_key_id="test",
+        aws_secret_access_key="test",  # noqa: S106
+        config=lazy_runner.ACK_BOTO_CONFIG,
+    )
 
 
-@pytest.mark.parametrize(
-    ("put_latency", "put_error", "invoke", "slack_latency"),
-    [
-        (0.9, None, _sleep_then(0.9), 0),
-        (0.5, None, _sleep_then(1.0, botocore.exceptions.ReadTimeoutError(endpoint_url="https://lambda")), 0.9),
-        (1.0, STORE_ERROR, _sleep_then(0), 0.9),
-    ],
-    ids=["stored-and-invoked", "invoke-timed-out", "store-failed"],
-)
-def test_slack_gets_its_answer_within_3_seconds(env, put_latency, put_error, invoke, slack_latency):
-    """Slow calls, each answering within its 1 s timeout, still leave the ack inside Slack's 3 s."""
-    env.table.put_latency, env.table.put_error = put_latency, put_error
-    env.lambda_client.invoke.side_effect = invoke
-    env.slack.chat_postEphemeral.side_effect = _sleep_then(slack_latency)
+@pytest.mark.parametrize(("silent", "first_failure"), [("dynamodb", "Could not store"), ("lambda", "unknown outcome")])
+def test_slack_gets_its_answer_well_within_3_seconds_when_aws_and_slack_never_answer(
+    env, silent_endpoint, silent, first_failure, monkeypatch
+):
+    """Real botocore and Slack clients, with the ack path's own configs, against a socket that never answers."""
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.setattr(env.main.lazy, "table_name", "requester")
+    monkeypatch.setattr(env.main.lazy, "dynamodb" if silent == "dynamodb" else "lambda_client", _real_client(silent, silent_endpoint))
+    monkeypatch.setattr(lazy_runner, "WebClient", lambda **kwargs: WebClient(base_url=f"{silent_endpoint}/api/", **kwargs))
     started = time.monotonic()
-    assert env.main.lambda_handler(_slack_event(_button("approve"), timestamp=int(time.time())), CONTEXT)["statusCode"] == 200  # noqa: PLR2004
-    assert time.monotonic() - started < 3  # noqa: PLR2004
+    with patch.object(lazy_runner.logger, "exception") as log_exception:
+        assert env.main.lambda_handler(_slack_event(_button("approve"), timestamp=int(time.time())), CONTEXT)["statusCode"] == 200  # noqa: PLR2004
+    assert time.monotonic() - started < 2  # noqa: PLR2004
+    aws_failure, slack_failure = (call.args[0] for call in log_exception.call_args_list)
+    assert first_failure in aws_failure and "timeout" in aws_failure.lower()
+    assert "Could not tell the user" in slack_failure and "timed out" in slack_failure

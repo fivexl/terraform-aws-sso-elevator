@@ -33,13 +33,13 @@ Slack drops a request that is not answered within 3 seconds. So the requester an
 
 That second invocation carries no Slack secret:
 
-1. After checking Slack's signature, the requester stores the request body in its DynamoDB table, named after `requester_lambda_name`. It drops Slack's verification `token`, `response_url` and `response_urls` first, and signs the result with the Slack signing secret. Slack's own signature and timestamp are not stored.
+1. After checking Slack's signature, the requester stores the request body in its DynamoDB table, named after `requester_lambda_name`. It drops Slack's verification `token`, `response_url` and `response_urls` first, adds an `sso_elevator_deferred` marker, and signs the result with the Slack signing secret. Slack's own signature and timestamp are not stored.
 2. It invokes itself with a reference message that names the stored item.
-3. The deferred run deletes the item as it reads it, so a redelivered message finds nothing and does nothing. The rebuilt request then passes the same signature check as any Slack request, so an item older than 5 minutes, or one written without the signing secret, is rejected.
+3. The deferred run deletes the item as it reads it, so a redelivered message finds nothing and does nothing. The rebuilt request then passes the same signature check as any Slack request, so an item older than 5 minutes, or one written without the signing secret, is rejected. The deferred run also requires the marker, and the Slack route refuses any request that carries it, so a stored item replayed to the public endpoint does nothing.
 
 Items expire after an hour. Lambda drops an asynchronous event older than 4 minutes, which keeps it inside the signature window.
 
-If the item cannot be stored, or Lambda rejects the invoke, nothing runs. A button click gets an ephemeral "Could not process your click right now, please try again", and its buttons stay live. A shortcut or form gets a direct message, "Could not submit your access request right now, please try again"; the typed input is lost. If the invoke times out, the item is kept and the user is told "Your click may not have gone through; if nothing happens within a minute, try again."
+If the item cannot be stored, or Lambda rejects the invoke with a 4xx, nothing runs. A button click gets an ephemeral "Could not process your click right now, please try again", and its buttons stay live. A shortcut or form gets a direct message, "Could not submit your access request right now, please try again"; the typed input is lost. If the invoke times out or Lambda answers with a 5xx, the item may still run, so it is kept and the user is told "Your click may not have gone through; if nothing happens within a minute, try again."
 
 ### Dead-Letter Messages
 
@@ -57,7 +57,7 @@ With `aws_sns_topic_subscription_email` set, a deferred run that fails, or that 
 }
 ```
 
-`channel_id` and `message_ts` are present for a button click only. The requester's logs name each run by the last 8 characters of `lazy_ref`. The item itself cannot be read back: the requester has no read access to the table, and the item is gone once its run starts or its hour is up. Revoker and attribute-syncer dead-letter messages are unchanged.
+`channel_id` and `message_ts` are present for a button click only. The requester's logs name each run by the last 8 characters of `lazy_ref`. The requester cannot read an item without deleting it, since it has no read access to the table, and the item is gone once its run starts or its hour is up. A run that cannot delete its item, including when DynamoDB's answer is lost, fails, so its reference reaches the topic rather than being dropped as already run. Revoker and attribute-syncer dead-letter messages are unchanged.
 
 At DEBUG, Slack Bolt logs every incoming Slack request in full, including the verification token and response URLs. `log_level` does not reach Bolt's logger, but a DEBUG root logger does, such as Lambda's own application log level set to DEBUG. Use that only briefly, and only where the logs are as protected as the Slack secrets.
 
