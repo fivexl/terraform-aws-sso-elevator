@@ -379,13 +379,13 @@ def _ends_request(decision: AccessRequestDecision | ApproveRequestDecision) -> b
 class GrantResult:
     """How a grant ended; a refused grant raises sso.GrantRejected instead. The new revoke stays scheduled at ends_at.
     provisioning: Identity Center was still creating the assignment at the deadline; every revoke is kept.
-    unconfirmed: why the grant's outcome is unknown; every revoke of the same access is kept.
+    unconfirmed: why the grant's outcome is unknown, None when it is known; every revoke of the same access is kept.
     replaced: the earlier revokes of the same access this grant deleted, so their requests show Extended.
     warnings: what went wrong after a confirmed grant, for the request's thread."""
 
     ends_at: datetime.datetime
     provisioning: bool = False
-    unconfirmed: str = ""
+    unconfirmed: str | None = None
     replaced: list[RevokeEvent | GroupRevokeEvent] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
 
@@ -410,9 +410,10 @@ def _grant_revoke_first(
             logger.exception(f"Failed to delete the revoke schedule of a refused grant: {e}")
         raise
     except Exception as e:
-        logger.exception(f"Grant outcome unknown, keeping every revoke of this access: {e}")
-        audit("incomplete", f"grant outcome unknown: {e}")
-        return GrantResult(ends_at=ends_at, unconfirmed=str(e))
+        reason = str(e) or type(e).__name__  # TimeoutError() has no message, and the outcome is still unknown
+        logger.exception(f"Grant outcome unknown, keeping every revoke of this access: {reason}")
+        audit("incomplete", f"grant outcome unknown: {reason}")
+        return GrantResult(ends_at=ends_at, unconfirmed=reason)
     if not done:
         audit("incomplete", "provisioning still in progress at deadline")
         return GrantResult(ends_at=ends_at, provisioning=True)

@@ -469,7 +469,7 @@ def _cli_success_message(result: access_control.GrantResult | None) -> str:
             "Access request approved. Identity Center is still provisioning it; "
             f"it should be usable within a few minutes and will be revoked at {ends_at}."
         )
-    if result.unconfirmed:
+    if result.unconfirmed is not None:
         return (
             "Access request approved, but SSO Elevator could not confirm the grant; see the request's Slack thread. "
             f"Any access it gave will be revoked at {ends_at}."

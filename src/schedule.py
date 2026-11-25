@@ -195,6 +195,13 @@ def create_revoke_schedule(client: EventBridgeSchedulerClient, revoke_event: Rev
     )
 
 
+def reschedule_revoke(client: EventBridgeSchedulerClient, revoke_event: RevokeEvent, after: timedelta) -> RevokeEvent:
+    """Schedules the same revoke again under a new name; returns the rescheduled event."""
+    again = revoke_event.model_copy(update={"schedule_name": revoke_schedule_name()})
+    create_revoke_schedule(client, again, (datetime.now(timezone.utc) + after).replace(microsecond=0))
+    return again
+
+
 def schedule_discard_buttons_event(
     schedule_client: EventBridgeSchedulerClient,
     time_stamp: str,

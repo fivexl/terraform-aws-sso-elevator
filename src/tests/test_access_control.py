@@ -1585,12 +1585,24 @@ def test_an_unknown_outcome_keeps_every_revoke(grant_path, error):
     assert entry.error_message == f"grant outcome unknown: {error}"
 
 
+def test_a_message_less_error_still_leaves_the_outcome_unknown(grant_path):
+    """str(TimeoutError()) is empty; an empty reason must not read as a confirmed grant."""
+    grant_path.grant.side_effect = TimeoutError()
+
+    result = grant_path.run()
+
+    assert result.unconfirmed == "TimeoutError"
+    grant_path.delete_schedule.assert_not_called()
+    (entry,) = _entries(grant_path.log_operation)
+    assert entry.error_message == "grant outcome unknown: TimeoutError"
+
+
 def test_failing_to_delete_older_revokes_keeps_the_grant_and_warns(grant_path):
     grant_path.replace_older_revokes.side_effect = RuntimeError("scheduler down")
 
     result = grant_path.run()
 
-    assert not result.unconfirmed
+    assert result.unconfirmed is None
     assert result.replaced == []
     assert result.warnings == [
         "an earlier revoke of this access could not be removed, so access may end at that earlier time: scheduler down"

@@ -349,6 +349,48 @@ def test_grant_account_assignment_with_no_time_left_skips_the_describe_call(dead
     client.describe_account_assignment_creation_status.assert_not_called()
 
 
+@pytest.mark.parametrize("operation", ["creation", "deletion"])
+def test_polling_starts_no_call_once_a_sleep_crosses_the_deadline(monkeypatch, operation):  # noqa: ANN001
+    clock = [1000.0]
+    sleeps: list[float] = []
+    monkeypatch.setattr(sso.time, "monotonic", lambda: clock[0])
+
+    def sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        clock[0] += 5  # a slow sleep overshoots the 1.5 s that were left
+
+    monkeypatch.setattr(sso.time, "sleep", sleep)
+    sso.start_deadline(MagicMock(get_remaining_time_in_millis=lambda: (1.5 + sso.DEADLINE_MARGIN_SECONDS) * 1000))
+    key = f"AccountAssignment{operation.capitalize()}Status"
+    client = MagicMock()
+    getattr(client, f"{'create' if operation == 'creation' else 'delete'}_account_assignment").return_value = {key: _status("IN_PROGRESS")}
+    describe = getattr(client, f"describe_account_assignment_{operation}_status")
+    describe.return_value = {key: _status("IN_PROGRESS")}
+
+    if operation == "creation":
+        assert sso.grant_account_assignment(client, client, ASSIGNMENT).status == "IN_PROGRESS"
+    else:
+        with pytest.raises(errors.AccountAssignmentError, match="IN_PROGRESS"):
+            sso.delete_account_assignment_and_wait_for_result(client, ASSIGNMENT)
+    assert describe.call_count == 1
+    assert sleeps == [1]
+
+
+def test_polling_caps_the_sleep_to_the_time_left(monkeypatch):  # noqa: ANN001
+    clock = [1000.0]
+    sleeps: list[float] = []
+    monkeypatch.setattr(sso.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(sso.time, "sleep", lambda s: (sleeps.append(s), clock.__setitem__(0, clock[0] + s)))
+    sso.start_deadline(MagicMock(get_remaining_time_in_millis=lambda: (0.25 + sso.DEADLINE_MARGIN_SECONDS) * 1000))
+    client = MagicMock()
+    client.create_account_assignment.return_value = {"AccountAssignmentCreationStatus": _status("IN_PROGRESS")}
+    client.describe_account_assignment_creation_status.return_value = {"AccountAssignmentCreationStatus": _status("IN_PROGRESS")}
+
+    assert sso.grant_account_assignment(client, client, ASSIGNMENT).status == "IN_PROGRESS"
+    assert sleeps == [pytest.approx(0.25)]
+    assert client.describe_account_assignment_creation_status.call_count == 1
+
+
 def test_grant_account_assignment_rejects_a_failed_creation(deadline):  # noqa: ANN001
     deadline(30)
     client = MagicMock()

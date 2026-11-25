@@ -3,7 +3,7 @@ and how revocations and expiry show on the request message."""
 
 import json
 import sys
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import ANY, MagicMock, patch
 
@@ -302,6 +302,7 @@ def _revoke_account(revoker, slack_client, revoke_event, post_update_to_slack=Tr
             sso_client=MagicMock(),
             cfg=MagicMock(post_update_to_slack=post_update_to_slack, slack_channel_id="C1"),
             scheduler_client=MagicMock(),
+            schedule_create_client=MagicMock(),
             org_client=MagicMock(),
             slack_client=slack_client,
         )
@@ -716,28 +717,83 @@ def test_revoke_rechecks_for_a_creation_that_finished_between_the_two_checks(rev
     assert slack_client.chat_update.call_args.kwargs["text"].startswith(":lock: *Ended")
 
 
-def test_revoke_waits_for_a_creation_still_in_flight(revoker):
-    """A grant that hit its deadline may still be provisioning: raising hands the event to the async retries."""
-    slack_client = MagicMock()
+def _run_revoke(revoker, revoke_event, slack_client, exists, in_flight):  # noqa: ANN001, ANN202
+    """One revoker run against live state: exists and in_flight answer the existence and in-flight checks."""
+    slack_client.conversations_history.return_value = {"messages": [APPROVED_MESSAGE]}
     with (
-        patch.object(revoker.sso, "account_assignment_exists", return_value=False),
-        patch.object(revoker.sso, "account_assignment_creation_in_flight", return_value=True),
+        patch.object(revoker.sso, "account_assignment_exists", return_value=exists),
+        patch.object(revoker.sso, "account_assignment_creation_in_flight", return_value=in_flight),
+        patch.object(revoker.sso, "delete_account_assignment_and_wait_for_result", return_value=MagicMock(request_id="r")) as mock_delete,
+        patch.object(revoker.sso, "describe_permission_set", return_value=MagicMock()) as mock_ps,
+        patch.object(revoker.s3, "log_operation_best_effort") as mock_log,
         patch.object(revoker.schedule, "delete_schedule") as mock_delete_schedule,
-        patch.object(revoker.s3, "log_operation") as mock_log,
-        pytest.raises(RuntimeError, match="still being created"),
+        patch.object(revoker.organizations, "describe_account", return_value=entities.aws.Account(id="222222222222", name="aft")),
     ):
+        mock_ps.return_value.name = "ReadOnly"
+        create_client = MagicMock()
         revoker.handle_scheduled_account_assignment_deletion(
-            revoke_event=_revoke_event(),
+            revoke_event=revoke_event,
             sso_client=MagicMock(),
-            cfg=MagicMock(),
+            cfg=MagicMock(post_update_to_slack=False),
             scheduler_client=MagicMock(),
+            schedule_create_client=create_client,
             org_client=MagicMock(),
             slack_client=slack_client,
         )
+    return SimpleNamespace(create=create_client.create_schedule, delete=mock_delete, delete_schedule=mock_delete_schedule, log=mock_log)
 
-    mock_delete_schedule.assert_not_called()
-    mock_log.assert_not_called()
+
+def _rescheduled_event(create_schedule: MagicMock) -> events.RevokeEvent:
+    (call,) = create_schedule.call_args_list
+    target = json.loads(call.kwargs["Target"]["Input"])
+    assert target["action"] == "event_bridge_revoke"
+    return events.RevokeEvent.model_validate_json(target["revoke_event"])
+
+
+def test_revoke_reschedules_while_a_creation_is_still_in_flight(revoker):
+    """Provisioning can outlast the async retries, so the revoke checks again in 5 minutes instead of raising."""
+    slack_client = MagicMock()
+    before = datetime.now(timezone.utc)
+
+    run = _run_revoke(revoker, _revoke_event(), slack_client, exists=False, in_flight=True)
+
+    kwargs = run.create.call_args.kwargs
+    at = datetime.fromisoformat(kwargs["ScheduleExpression"][3:-1]).replace(tzinfo=timezone.utc)
+    assert before + timedelta(minutes=5) - timedelta(seconds=1) <= at <= datetime.now(timezone.utc) + timedelta(minutes=5)
+    again = _rescheduled_event(run.create)
+    assert again.schedule_name == kwargs["Name"] != "s"
+    assert again.model_dump(exclude={"schedule_name"}) == _revoke_event().model_dump(exclude={"schedule_name"})
+    run.delete.assert_not_called()
+    run.delete_schedule.assert_not_called()
+    run.log.assert_not_called()
     slack_client.chat_update.assert_not_called()
+    slack_client.chat_postMessage.assert_not_called()
+
+
+def test_rescheduled_revoke_deletes_the_access_once_the_creation_succeeded(revoker):
+    first = _run_revoke(revoker, _revoke_event(), MagicMock(), exists=False, in_flight=True)
+    again = _rescheduled_event(first.create)
+
+    slack_client = MagicMock()
+    second = _run_revoke(revoker, again, slack_client, exists=True, in_flight=False)
+
+    second.delete.assert_called_once()
+    second.create.assert_not_called()
+    second.delete_schedule.assert_called_once_with(ANY, again.schedule_name)
+    assert second.log.call_args.args[0].error_message is None
+    assert slack_client.chat_update.call_args.kwargs["text"].startswith(":lock: *Ended")
+
+
+def test_rescheduled_revoke_finds_nothing_once_the_creation_failed(revoker):
+    first = _run_revoke(revoker, _revoke_event(), MagicMock(), exists=False, in_flight=True)
+    again = _rescheduled_event(first.create)
+
+    second = _run_revoke(revoker, again, MagicMock(), exists=False, in_flight=False)
+
+    second.delete.assert_not_called()
+    second.create.assert_not_called()
+    second.delete_schedule.assert_called_once_with(ANY, again.schedule_name)
+    assert second.log.call_args.args[0].error_message == "assignment not found at revoke time"
 
 
 @pytest.mark.parametrize(("state_word", "ends"), [("Approved", True), ("Failed", False), ("Unconfirmed", False)])
@@ -809,6 +865,7 @@ def test_revoke_whose_deletion_is_still_in_progress_at_the_deadline_raises(revok
             sso_client=sso_client,
             cfg=MagicMock(),
             scheduler_client=MagicMock(),
+            schedule_create_client=MagicMock(),
             org_client=MagicMock(),
             slack_client=slack_client,
         )

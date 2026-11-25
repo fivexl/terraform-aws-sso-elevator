@@ -398,6 +398,15 @@ def test_report_grant_outcome_says_an_earlier_revoke_remains_when_the_outcome_is
     mock_extended.assert_called_once_with(client, [], card.subject, "C1", "1.5")
 
 
+def test_report_grant_outcome_shows_an_empty_unconfirmed_reason_as_unconfirmed(slack_helpers_module):
+    sh = slack_helpers_module
+    card = sh.RequestCard.for_request(_account_request(sh))
+
+    client, _ = _report(sh, card, sh.access_control.GrantResult(ends_at=ENDS, unconfirmed=""))
+
+    assert client.chat_update.call_args.kwargs["text"].startswith(":warning: *Unconfirmed")
+
+
 @pytest.mark.parametrize(("word", "shows_access"), [("Approved", True), ("Auto-approved", True), ("Granted", True), ("Failed", False)])
 def test_card_shows_access_reads_the_title(slack_helpers_module, word, shows_access):  # noqa: ANN001
     sh = slack_helpers_module

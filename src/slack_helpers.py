@@ -538,7 +538,7 @@ def report_grant_outcome(  # noqa: PLR0913
     requester = card.requester_slack_id
     if result is not None:
         ends_at = slack_time(result.ends_at)
-        if result.unconfirmed:
+        if result.unconfirmed is not None:
             state = RequestState.unconfirmed(decided_by, result.ends_at)
             text = (
                 f"SSO Elevator could not confirm whether access was granted: {result.unconfirmed}. "

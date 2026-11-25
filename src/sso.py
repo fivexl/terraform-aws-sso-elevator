@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import datetime
-from datetime import timezone
 import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Dict, Generator, Optional, TypeAlias, TypeVar
@@ -168,21 +166,15 @@ def describe_account_assignment_deletion_status(
     return AccountAssignmentStatus.from_type_def(response["AccountAssignmentDeletionStatus"])
 
 
-def retry_while(
-    fn: Callable[[], T],
-    condition: Callable[[T], bool],
-    *,
-    timeout_seconds: float,
-    retry_period_seconds: int = 1,
-) -> T:
-    start = datetime.datetime.now(timezone.utc)
-    while True:
-        response = fn()
-        if datetime.datetime.now(timezone.utc) - start >= datetime.timedelta(seconds=timeout_seconds):
-            return response
-        if not condition(response):
-            return response
-        time.sleep(retry_period_seconds)
+def poll_until_deadline(fn: Callable[[], T], condition: Callable[[T], bool], first: T, *, retry_period_seconds: float = 1) -> T:
+    """Calls fn while condition holds and seconds_left() remains, never starting a call after the deadline.
+    Returns the last result, which still meets condition when time ran out."""
+    result = first
+    while condition(result) and seconds_left() > 0:
+        result = fn()
+        if condition(result):
+            time.sleep(min(retry_period_seconds, seconds_left()))
+    return result
 
 
 def grant_account_assignment(
@@ -196,14 +188,10 @@ def grant_account_assignment(
         if is_refusal(e):
             raise GrantRejected(str(e)) from e
         raise
-    # No time left (the CLI's budget is spent): one more describe call would only delay the answer.
-    if AccountAssignmentStatus.is_in_progress(result) and seconds_left() > 0:
-        request_id = result.request_id
-        result = retry_while(
-            lambda: describe_account_assignment_creation_status(client, assignment, request_id),
-            condition=AccountAssignmentStatus.is_in_progress,
-            timeout_seconds=seconds_left(),
-        )
+    request_id = result.request_id
+    result = poll_until_deadline(
+        lambda: describe_account_assignment_creation_status(client, assignment, request_id), AccountAssignmentStatus.is_in_progress, result
+    )
     if AccountAssignmentStatus.is_failed(result):
         # logger.error: the failure is a status, not an exception with a traceback to attach.
         logger.error("Account assignment creation failed", extra={"status": result})
@@ -217,13 +205,10 @@ def delete_account_assignment_and_wait_for_result(client: SSOAdminClient, assign
     result = delete_account_assignment(client, assignment)
     # Logged before any wait can raise: a retry that finds the access gone can be traced to this deletion.
     logger.info("Account assignment deletion requested", extra={"request_id": result.request_id})
-    if AccountAssignmentStatus.is_in_progress(result):
-        request_id = result.request_id
-        result = retry_while(
-            lambda: describe_account_assignment_deletion_status(client, assignment, request_id),
-            condition=AccountAssignmentStatus.is_in_progress,
-            timeout_seconds=seconds_left(),
-        )
+    request_id = result.request_id
+    result = poll_until_deadline(
+        lambda: describe_account_assignment_deletion_status(client, assignment, request_id), AccountAssignmentStatus.is_in_progress, result
+    )
     if not AccountAssignmentStatus.is_ready(result):
         e = errors.AccountAssignmentError(f"Account assignment deletion did not finish: {result.status} {result.failure_reason or ''}")
         # logger.error: e is built here, with no active exception to attach a traceback from.

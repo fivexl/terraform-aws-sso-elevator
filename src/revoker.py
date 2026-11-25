@@ -39,6 +39,7 @@ org_client = boto3.client("organizations")  # type: ignore  # noqa: PGH003
 sso_client = boto3.client("sso-admin", config=config.IDENTITY_CENTER_BOTO_CONFIG)  # type: ignore # noqa: PGH003
 identitystore_client = boto3.client("identitystore", config=config.IDENTITY_CENTER_BOTO_CONFIG)  # type: ignore # noqa: PGH003
 scheduler_client = boto3.client("scheduler", config=config.SCHEDULER_BOTO_CONFIG)  # type: ignore # noqa: PGH003
+schedule_create_client = boto3.client("scheduler", config=config.SCHEDULER_CREATE_BOTO_CONFIG)  # type: ignore # noqa: PGH003
 events_client = boto3.client("events")  # type: ignore # noqa: PGH003
 ssm_client = boto3.client("ssm")  # type: ignore # noqa: PGH003
 lambda_client = boto3.client("lambda")  # type: ignore # noqa: PGH003
@@ -65,6 +66,7 @@ def lambda_handler(event: dict, context) -> SlackResponse | None:  # type: ignor
                 sso_client=sso_client,
                 cfg=cfg,
                 scheduler_client=scheduler_client,
+                schedule_create_client=schedule_create_client,
                 org_client=org_client,
                 slack_client=slack_client,
             )
@@ -306,6 +308,7 @@ def report_scheduled_revocation(  # noqa: PLR0913
 
 
 NOT_FOUND_AT_REVOKE = "assignment not found at revoke time"
+PROVISIONING_RECHECK = timedelta(minutes=5)
 
 
 def report_nothing_to_revoke(
@@ -338,6 +341,7 @@ def handle_scheduled_account_assignment_deletion(  # noqa: PLR0913
     sso_client: SSOAdminClient,
     cfg: config.Config,
     scheduler_client: EventBridgeSchedulerClient,
+    schedule_create_client: EventBridgeSchedulerClient,
     org_client: OrganizationsClient,
     slack_client: slack_sdk.WebClient,
 ) -> None:
@@ -348,8 +352,13 @@ def handle_scheduled_account_assignment_deletion(  # noqa: PLR0913
     found = sso.account_assignment_exists(sso_client, user_account_assignment)
     if not found:
         if sso.account_assignment_creation_in_flight(sso_client, user_account_assignment):
-            # Raising hands the event to the async retries, by when the creation has finished.
-            raise RuntimeError("The account assignment is still being created; the revoke will be retried")
+            # Provisioning can outlast the async retries; checking again later has no retry cap.
+            again = schedule.reschedule_revoke(schedule_create_client, revoke_event, PROVISIONING_RECHECK)
+            logger.info(
+                "The account assignment is still being created; the revoke is rescheduled",
+                extra={"schedule_name": again.schedule_name, "after": PROVISIONING_RECHECK},
+            )
+            return
         # A creation that finished between the two checks is no longer in flight, but exists now.
         found = sso.account_assignment_exists(sso_client, user_account_assignment)
     if found:

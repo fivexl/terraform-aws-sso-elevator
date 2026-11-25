@@ -917,8 +917,15 @@ def test_handle_cli_access_request_reports_a_grant_still_provisioning_as_approve
                 "Any access it gave will be revoked at 2026-11-19 13:00 UTC."
             ),
         ),
+        (
+            {"unconfirmed": ""},
+            (
+                "Access request approved, but SSO Elevator could not confirm the grant; see the request's Slack thread. "
+                "Any access it gave will be revoked at 2026-11-19 13:00 UTC."
+            ),
+        ),
     ],
-    ids=["sent to approvers", "granted", "unconfirmed"],
+    ids=["sent to approvers", "granted", "unconfirmed", "unconfirmed without a reason"],
 )
 def test_handle_cli_access_request_says_how_the_request_ended(main_module, result, message):
     event = _cli_request_event(
