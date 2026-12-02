@@ -54,6 +54,7 @@ module "access_requester_slack_handler" {
       SCHEDULE_GROUP_NAME                     = var.schedule_group_name
 
       SSO_INSTANCE_ARN                            = local.sso_instance_arn
+      EXCLUDED_MANAGEMENT_ACCOUNT_ID              = local.excluded_management_account_id
       SCHEDULE_POLICY_ARN                         = aws_iam_role.eventbridge_role.arn
       REVOKER_FUNCTION_ARN                        = local.revoker_lambda_arn
       REVOKER_FUNCTION_NAME                       = var.revoker_lambda_name

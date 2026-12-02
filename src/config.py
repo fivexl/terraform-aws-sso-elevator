@@ -172,6 +172,10 @@ class Config(BaseSettings):
 
     sso_instance_arn: str
 
+    # The management account when Elevator runs in a delegated administrator account, which cannot
+    # manage access there, so account lists leave it out. "" when Elevator runs in the management account.
+    excluded_management_account_id: str = ""
+
     # Id of the REST API: the audience a CLI identity proof must name (cli_proof). "" means the CLI
     # route is disabled and main.py rejects every CLI event. Public, not a secret.
     cli_expected_api_id: str = ""
