@@ -2,6 +2,19 @@
 
 Notable changes to the Terraform module, the `elevator` CLI and the Lambda images, which share one version. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [5.0.2] - 2026-12-03
+
+### Added
+
+- `s3_bucket_policy_for_audit_entry`: custom bucket policy JSON merged into the audit entry bucket when this module creates it. Use it to grant extra principals read access on the bucket policy. Ignored when `s3_name_of_the_existing_bucket` is set.
+
+### Changed
+
+- Requires Terraform `>= 1.14.8` (was `~> 1.11`).
+- Audit and config buckets use `fivexl/account-baseline` `s3_baseline` `2.1.9` (was `2.1.6`).
+
+The module, CLI, and Lambda images ship as `5.0.2`. `ecr_repo_tag` defaults to `5.0.2`.
+
 ## [5.0.1] - 2026-10-14
 
 ### Changed

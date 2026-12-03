@@ -93,7 +93,7 @@ def test_uv_versions_skips_the_project_itself():
     lock = """
 [[package]]
 name = "sso-elevator"
-version = "4.2.2"
+version = "5.0.2"
 source = { editable = "." }
 
 [[package]]

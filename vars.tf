@@ -8,8 +8,8 @@ variable "ecr_repo_tag" {
   description = "The tag of the image in the ECR repository."
   type        = string
   # Repository releases use one version for the module, Elevator CLI, and
-  # pre-built images. Keep this default aligned with the next release tag.
-  default = "5.0.0"
+  # pre-built images. Keep this default aligned with the release tag.
+  default = "5.0.2"
 }
 
 variable "use_pre_created_image" {
@@ -138,6 +138,16 @@ variable "s3_bucket_name_for_audit_entry" {
   EOT
   type        = string
   default     = "sso-elevator-audit-entry"
+}
+
+variable "s3_bucket_policy_for_audit_entry" {
+  description = <<EOT
+  Custom bucket policy JSON for the audit entry bucket created by this module.
+  Merged into the s3_baseline bucket policy. Use this to grant extra principals read access on the bucket policy.
+  Applied only when the module creates the bucket. Ignored when s3_name_of_the_existing_bucket is set.
+  EOT
+  type        = string
+  default     = null
 }
 
 variable "s3_bucket_partition_prefix" {

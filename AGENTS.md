@@ -70,8 +70,11 @@ Wire a new configuration parameter through `vars.tf`, the
 - Stable bare SemVer tags such as `4.4.3` are shared by the Terraform module,
   Elevator CLI, Homebrew cask, and Lambda images. Do not use `elevator-v*`, a
   leading `v`, or prerelease tags.
-- Prepare releases on `main` and keep `vars.tf`'s `ecr_repo_tag`, generated
-  README documentation, and the intended tag on the same version.
+- Prepare releases on `main` and keep `vars.tf`'s `ecr_repo_tag`,
+  `src/pyproject.toml`, generated README documentation, and the intended tag
+  on the same version. A release publishes the module, CLI, cask, and Lambda
+  images together. Do not ship a Terraform-only release that leaves
+  `ecr_repo_tag` on the previous version.
 - Add the version's `CHANGELOG.md` entry in the release PR.
 - Pushing the tag is the only release trigger. GitHub Actions creates the
   release and generated notes; do not create a GitHub Release manually.
