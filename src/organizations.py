@@ -54,12 +54,12 @@ def describe_account(client: OrganizationsClient, account_id: str) -> Account:
     return parse_account(account)
 
 
+def _accounts_in_config(accounts: list[Account], cfg: config.Config) -> list[Account]:
+    return [ac for ac in accounts if ac.id != cfg.excluded_management_account_id and ("*" in cfg.accounts or ac.id in cfg.accounts)]
+
+
 def get_accounts_from_config(client: OrganizationsClient, cfg: config.Config) -> list[Account]:
-    if "*" in cfg.accounts:
-        accounts = list_accounts(client)
-    else:
-        accounts = [ac for ac in list_accounts(client) if ac.id in cfg.accounts]
-    return accounts
+    return _accounts_in_config(list_accounts(client), cfg)
 
 
 def get_accounts_from_config_with_cache(
@@ -81,9 +81,4 @@ def get_accounts_from_config_with_cache(
     Returns:
         List of accounts based on config
     """
-    all_accounts = list_accounts_with_cache(org_client, s3_client, cfg)
-
-    if "*" in cfg.accounts:
-        return all_accounts
-    else:
-        return [ac for ac in all_accounts if ac.id in cfg.accounts]
+    return _accounts_in_config(list_accounts_with_cache(org_client, s3_client, cfg), cfg)

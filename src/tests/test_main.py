@@ -41,9 +41,7 @@ def _fake_accounts_from_config(_org_client, _s3_client, cfg):
     """Mirrors organizations.get_accounts_from_config_with_cache's own
     wildcard-vs-filter contract (see organizations.py), against the fixed
     catalog above instead of a real Organizations account list."""
-    if "*" in cfg.accounts:
-        return _REAL_ACCOUNTS
-    return [a for a in _REAL_ACCOUNTS if a.id in cfg.accounts]
+    return [a for a in _REAL_ACCOUNTS if a.id != cfg.excluded_management_account_id and ("*" in cfg.accounts or a.id in cfg.accounts)]
 
 
 def _fake_permission_sets_from_config(_sso_client, _s3_client, cfg):

@@ -17,7 +17,7 @@ resource "aws_organizations_delegated_administrator" "sso" {
 
 That is the only prerequisite for running the module in the delegated administrator account.
 
-**The delegated administrator cannot manage access to the management account.** Permission sets provisioned to the management account can only be managed from the management account; using one from the delegated account fails with "Access Denied". So an elevator deployed in the delegated account cannot grant account-level access to the management account. To grant temporary access to it anyway:
+**The delegated administrator cannot manage access to the management account.** Permission sets provisioned to the management account can only be managed from the management account; using one from the delegated account fails with "Access Denied". So an elevator deployed in the delegated account cannot grant account-level access to the management account. It leaves that account out of every account list, even with `"Resource": "*"`: Slack and the CLI do not offer it, and the revoker's sweep skips it. To grant temporary access to it anyway:
 
 1. In the management account, create a `ManagementAccountAccess` group and permission set with the permissions you need.
 2. From the management account, assign that group and permission set to the management account.
