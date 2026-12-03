@@ -1,7 +1,7 @@
 module "audit_bucket" {
   count   = var.s3_name_of_the_existing_bucket == "" ? 1 : 0
   source  = "fivexl/account-baseline/aws//modules/s3_baseline"
-  version = "2.1.6"
+  version = "2.1.9"
 
   bucket_name = local.s3_bucket_name
 
@@ -14,11 +14,12 @@ module "audit_bucket" {
 
   object_lock_configuration = var.s3_object_lock ? var.s3_object_lock_configuration : null
   logging                   = var.s3_logging
+  policy                    = var.s3_bucket_policy_for_audit_entry
 }
 
 module "config_bucket" {
   source  = "fivexl/account-baseline/aws//modules/s3_baseline"
-  version = "2.1.6"
+  version = "2.1.9"
 
   bucket_name = local.config_bucket_name
 

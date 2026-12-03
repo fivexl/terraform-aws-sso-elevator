@@ -605,7 +605,7 @@ wheels = [
 
 [[package]]
 name = "sso-elevator"
-version = "4.2.2"
+version = "5.0.2"
 source = { editable = "." }
 dependencies = [
     { name = "boto3-stubs", extra = ["events", "identitystore", "organizations", "s3", "scheduler", "ssm", "sso-admin"] },
