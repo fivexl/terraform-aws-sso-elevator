@@ -17,7 +17,7 @@ from access_control import (
     make_decision_on_access_request,
     make_decision_on_approve_request,
 )
-from statement import Statement
+from statement import GroupStatement, Statement
 
 # ruff: noqa: ANN201, ANN001
 
@@ -999,6 +999,95 @@ def test_make_decision_on_approve_request(test_cases_for_approve_request_decisio
     assert (
         make_decision_on_approve_request(**test_cases_for_approve_request_decision["in"]) == test_cases_for_approve_request_decision["out"]
     )
+
+
+@pytest.fixture(params=["account", "group"])
+def overlapping_self_approval_policies(request):
+    member_group_id = "11111111-1111-1111-1111-111111111111"
+    if request.param == "account":
+        model = Statement
+        allow_resource = {"resource": ["*"], "permission_set": ["*"]}
+        deny_resource = {"resource": ["111111111111"], "permission_set": ["AdministratorAccess"]}
+        target = {"account_id": "111111111111", "permission_set_name": "AdministratorAccess"}
+    else:
+        model = GroupStatement
+        allow_resource = {"resource": [member_group_id, "22222222-2222-2222-2222-222222222222"]}
+        deny_resource = {"resource": [member_group_id]}
+        target = {"group_id": member_group_id}
+    allow = model.model_validate({**allow_resource, "approvers": ["CTO@test.com"], "allow_self_approval": True})
+    deny = model.model_validate(
+        {
+            **deny_resource,
+            "approvers": ["CTO@test.com", "Approver2@test.com"],
+            "allow_self_approval": False,
+            "allowed_groups": [member_group_id],
+        }
+    )
+    return (
+        allow,
+        deny,
+        {
+            **target,
+            "requester_email": "cto@test.com",
+            "requester_group_ids": frozenset([member_group_id]),
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    ("approver_email", "permitted"),
+    [("CtO@test.com", False), ("approver2@test.com", True), ("outsider@test.com", False)],
+    ids=["self-approval-denied", "independent-approval-allowed", "unlisted-approver-denied"],
+)
+def test_overlapping_self_approval_deny_from_intake_to_click(overlapping_self_approval_policies, approver_email, permitted):
+    allow, deny, request = overlapping_self_approval_policies
+    statements = frozenset([allow, deny])
+    intake = make_decision_on_access_request(statements=statements, **request)
+    assert intake.grant is False
+    assert intake.reason == DecisionReason.RequiresApproval
+    assert intake.approvers == frozenset(["Approver2@test.com"])
+    assert intake.based_on_statements == statements
+
+    click = make_decision_on_approve_request(
+        action=entities.ApproverAction.Approve,
+        statements=statements,
+        approver_email=approver_email,
+        **request,
+    )
+    assert click.permit is permitted
+    assert click.grant is permitted
+    assert click.based_on_statements == (frozenset([deny]) if permitted else statements)
+
+
+@pytest.mark.parametrize(
+    "deny_overrides",
+    [
+        {"allow_self_approval": None},
+        {"allowed_users": ["other@test.com"], "allowed_groups": []},
+        {"allowed_groups": ["33333333-3333-3333-3333-333333333333"]},
+        {"approvers": ["Approver2@test.com"]},
+        {"resource": []},
+    ],
+    ids=["unset-not-explicit-deny", "ineligible-user", "ineligible-group", "requester-not-listed", "unaffected-resource"],
+)
+def test_self_approval_ignores_nonapplicable_denies(overlapping_self_approval_policies, deny_overrides):
+    allow, deny, request = overlapping_self_approval_policies
+    deny = type(deny).model_validate({**deny.model_dump(), **deny_overrides})
+    statements = frozenset([allow, deny])
+    intake = make_decision_on_access_request(statements=statements, **request)
+    assert intake.grant is True
+    assert intake.reason == DecisionReason.SelfApproval
+    assert intake.based_on_statements == frozenset([allow])
+
+    click = make_decision_on_approve_request(
+        action=entities.ApproverAction.Approve,
+        statements=statements,
+        approver_email="CtO@test.com",
+        **request,
+    )
+    assert click.permit is True
+    assert click.grant is True
+    assert click.based_on_statements == frozenset([allow])
 
 
 def test_make_decision_on_approve_request_recognizes_self_approval_despite_case_mismatch():

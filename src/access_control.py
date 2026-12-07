@@ -330,11 +330,16 @@ def make_decision_on_approve_request(  # noqa: PLR0913
     # reason.
     approver_email_normalized = approver_email.lower()
     requester_email_normalized = requester_email.lower()
+    is_self_approval = approver_email_normalized == requester_email_normalized
+    # Apply the same explicit-deny precedence as request intake.
+    explicit_deny_self_approval = any(
+        statement.allow_self_approval is False and requester_email_normalized in {a.lower() for a in statement.approvers}
+        for statement in affected_statements
+    )
     for statement in affected_statements:
         statement_approvers_normalized = {a.lower() for a in statement.approvers}
         if approver_email_normalized in statement_approvers_normalized:
-            is_self_approval = approver_email_normalized == requester_email_normalized
-            if is_self_approval and statement.allow_self_approval or not is_self_approval:
+            if not is_self_approval or (statement.allow_self_approval and not explicit_deny_self_approval):
                 return ApproveRequestDecision(
                     grant=action == entities.ApproverAction.Approve,
                     permit=True,
