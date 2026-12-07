@@ -193,6 +193,15 @@ data "aws_iam_policy_document" "revoker" {
       "${module.config_bucket.s3_bucket_arn}/*"
     ]
   }
+  dynamic "statement" {
+    for_each = var.config_bucket_kms_key_arn != null ? [var.config_bucket_kms_key_arn] : []
+    content {
+      sid       = "AllowConfigBucketKMS"
+      effect    = "Allow"
+      actions   = ["kms:Decrypt"]
+      resources = [statement.value]
+    }
+  }
 }
 
 resource "aws_cloudwatch_event_rule" "sso_elevator_scheduled_revocation" {
