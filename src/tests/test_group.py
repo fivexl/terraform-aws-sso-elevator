@@ -97,6 +97,19 @@ def test_requires_approval_all_approvers_found(group_module, slack_client):
     mocks.schedule.schedule_discard_buttons_event.assert_called_once()
 
 
+def test_requires_approval_without_approver_mentions(group_module, slack_client):
+    decision = _decision(access_control.DecisionReason.RequiresApproval, approvers=frozenset(["approver1@example.com"]))
+    sh = group_module.slack_helpers
+
+    with patch.object(sh, "cfg", sh.cfg.model_copy(update={"mention_approvers": False})):
+        _submit(group_module, slack_client, decision)
+
+    posted = slack_client.chat_postMessage.call_args_list[0].kwargs
+    assert posted["text"].startswith(":closed_lock_with_key: *Pending · group TestGroup")
+    assert any(b["block_id"] == "buttons" for b in posted["blocks"])
+    assert _thread_replies(slack_client) == []
+
+
 def test_requires_approval_some_approvers_missing(group_module, slack_client):
     decision = _decision(access_control.DecisionReason.RequiresApproval, approvers=frozenset(["approver1@example.com", "gone@example.com"]))
 

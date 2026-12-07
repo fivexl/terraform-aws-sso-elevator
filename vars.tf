@@ -365,6 +365,12 @@ Please ensure these permissions are enabled in the Slack app configuration.
 EOT
 }
 
+variable "mention_approvers" {
+  description = "Mention eligible approvers in the request thread. Set to false to post requests without looking up or mentioning approvers; approval authorization is unchanged."
+  type        = bool
+  default     = true
+}
+
 variable "lambda_timeout" {
   description = <<EOT
 Timeout in seconds for the requester and revoker Lambdas. They wait for IAM Identity Center until 60 seconds

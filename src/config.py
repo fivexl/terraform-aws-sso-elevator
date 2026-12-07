@@ -186,6 +186,7 @@ class Config(BaseSettings):
     secondary_fallback_email_domains: list
 
     send_dm_if_user_not_in_channel: bool = True
+    mention_approvers: bool = True
 
     sso_instance_arn: str
 
