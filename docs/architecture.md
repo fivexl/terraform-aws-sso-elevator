@@ -43,7 +43,7 @@ If the item cannot be stored, or Lambda rejects the invoke with a 4xx, nothing r
 
 ### Dead-Letter Messages
 
-With `aws_sns_topic_subscription_email` set, a deferred run that fails, or that Lambda drops, sends its event to the dead-letter SNS topic. For the requester that event is only the reference message:
+With `aws_sns_topic_subscription_email` set, a deferred run sends its event to the dead-letter SNS topic only when it times out, crashes outside its listener, cannot delete its item, or is dropped by Lambda. Bolt catches an error raised inside a listener, so a run that fails there, or ends with a non-200 status, sends nothing. For the requester that event is only the reference message:
 
 ```json
 {

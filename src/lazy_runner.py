@@ -1,7 +1,7 @@
 """Bolt lazy listeners that never put Slack's secrets in the async event.
 
-Bolt's own runner re-invokes the Lambda with the whole API Gateway event, so a failed run mailed Slack's
-token, response URLs and signature to the dead-letter topic. See docs/architecture.md#deferred-slack-runs."""
+Bolt's own runner re-invokes the Lambda with the whole API Gateway event, so a run that timed out or crashed
+mailed Slack's token, response URLs and signature to the dead-letter topic. See docs/architecture.md#deferred-slack-runs."""
 
 import json
 import re
@@ -217,6 +217,8 @@ def run_deferred(app: App, runner: StoredLazyRunner, event: dict) -> dict:
             "x-slack-bolt-lazy-function-name": item["function"]["S"],
         },
     )
+    # Bolt catches listener errors, and a status is not a Lambda error: only a timeout, a crash or a failed
+    # DeleteItem reaches the dead-letter topic.
     status = app.dispatch(request).status
     if status != 200:  # noqa: PLR2004
         logger.warning(f"Deferred run was refused with status {status}, such as a stale or edited item", extra=where)
