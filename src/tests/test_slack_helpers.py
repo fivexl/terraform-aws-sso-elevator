@@ -80,7 +80,8 @@ def _states(sh):  # noqa: ANN001, ANN202
         "failed": state.failed_with("Nobody can approve this request"),
         "ended": state.ended(sh.approved_by("U_APPROVER"), ENDS),
         "extended": state.extended(sh.approved_by("U_APPROVER"), "<https://x.slack.com/archives/C/p1|newer request>"),
-        "granted_not_scheduled": state.granted_not_scheduled(),
+        "provisioning": state.provisioning(sh.approved_by("U_APPROVER"), ENDS),
+        "unconfirmed": state.unconfirmed(sh.approved_by("U_APPROVER"), ENDS),
     }
 
 
@@ -94,7 +95,8 @@ EXPECTED_TITLES = {
     "failed": ":x: *Failed · ReadOnly → aft #222222222222 for* <@U_REQ>",
     "ended": ":lock: *Ended · ReadOnly → aft #222222222222 for* <@U_REQ>",
     "extended": ":repeat: *Extended · ReadOnly → aft #222222222222 for* <@U_REQ>",
-    "granted_not_scheduled": ":warning: *Granted · ReadOnly → aft #222222222222 for* <@U_REQ>",
+    "provisioning": ":hourglass_flowing_sand: *Granted · ReadOnly → aft #222222222222 for* <@U_REQ>",
+    "unconfirmed": ":warning: *Unconfirmed · ReadOnly → aft #222222222222 for* <@U_REQ>",
 }
 
 EXPECTED_STATUS = {
@@ -106,7 +108,13 @@ EXPECTED_STATUS = {
     "failed": "Nobody can approve this request · details in thread",
     "ended": "Approved by <@U_APPROVER> · access ended at <!date^1791132600^{time}|16:50 UTC>",
     "extended": "Approved by <@U_APPROVER> · extended by <https://x.slack.com/archives/C/p1|newer request>",
-    "granted_not_scheduled": "Access is live; the inconsistency check will remove it, or revoke manually · details in thread",
+    "provisioning": (
+        "Approved by <@U_APPROVER> · Identity Center is still provisioning; access will be revoked at <!date^1791132600^{time}|16:50 UTC>"
+    ),
+    "unconfirmed": (
+        "Approved by <@U_APPROVER> · could not confirm the grant; any access will be revoked at <!date^1791132600^{time}|16:50 UTC> "
+        "or sooner by an earlier revoke · details in thread"
+    ),
 }
 
 
@@ -328,13 +336,8 @@ def test_mark_requests_extended_skips_the_newer_requests_own_message(slack_helpe
     assert client.chat_update.call_args.kwargs["text"].startswith(":repeat: *Extended")
 
 
-def test_report_grant_outcome_shows_an_audit_write_failure_as_approved_with_a_thread_warning(slack_helpers_module):
-    """#238: the access is live and scheduled, so only the thread flags the missing audit record."""
-    sh = slack_helpers_module
-    card = sh.RequestCard.for_request(_account_request(sh))
+def _report(sh, card, result, error=None):  # noqa: ANN001, ANN202
     client = MagicMock()
-    old_event = object()
-
     with patch.object(sh, "mark_requests_extended") as mock_extended:
         sh.report_grant_outcome(
             client,
@@ -343,20 +346,72 @@ def test_report_grant_outcome_shows_an_audit_write_failure_as_approved_with_a_th
             card=card,
             decided_by=sh.approved_by("U_APPROVER"),
             auto=False,
-            duration=timedelta(minutes=30),
-            replaced=[],
-            error=sh.AuditWriteError("s3 down", [old_event]),
+            result=result,
+            error=error,
             dm_requester=True,
         )
+    return client, mock_extended
+
+
+def test_report_grant_outcome_shows_an_audit_write_failure_as_approved_with_a_thread_warning(slack_helpers_module):
+    """#238: the access is live and scheduled, so only the thread flags the missing audit record."""
+    sh = slack_helpers_module
+    card = sh.RequestCard.for_request(_account_request(sh))
+    old_event = object()
+    result = sh.access_control.GrantResult(ends_at=ENDS, replaced=[old_event], warnings=["the audit record could not be written: s3 down"])
+
+    client, mock_extended = _report(sh, card, result)
 
     assert client.chat_update.call_args.kwargs["text"].startswith(":white_check_mark: *Approved")
     thread, dm = (c.kwargs for c in client.chat_postMessage.call_args_list)
     assert thread["thread_ts"] == "1.5"
-    assert thread["text"].startswith("<@U_REQ> access granted, ends at <!date^")
-    assert thread["text"].endswith(", but the audit record could not be written: s3 down")
+    assert (
+        thread["text"]
+        == "<@U_REQ> access granted, ends at <!date^1791132600^{time}|16:50 UTC>, but the audit record could not be written: s3 down"
+    )
     assert dm["channel"] == "U_REQ"
-    assert dm["text"].startswith("Access granted: ReadOnly → aft #222222222222, ends at ")
+    assert dm["text"].startswith("ReadOnly → aft #222222222222: access granted, ends at ")
     mock_extended.assert_called_once_with(client, [old_event], card.subject, "C1", "1.5")
+
+
+def test_report_grant_outcome_shows_provisioning_as_granted_with_the_revoke_time(slack_helpers_module):
+    sh = slack_helpers_module
+    card = sh.RequestCard.for_request(_account_request(sh))
+
+    client, _ = _report(sh, card, sh.access_control.GrantResult(ends_at=ENDS, provisioning=True))
+
+    assert client.chat_update.call_args.kwargs["text"].startswith(":hourglass_flowing_sand: *Granted")
+    thread = client.chat_postMessage.call_args_list[0].kwargs
+    assert "Identity Center is still provisioning it, and it will be revoked at <!date^1791132600" in thread["text"]
+
+
+def test_report_grant_outcome_says_an_earlier_revoke_remains_when_the_outcome_is_unknown(slack_helpers_module):
+    sh = slack_helpers_module
+    card = sh.RequestCard.for_request(_account_request(sh))
+
+    client, mock_extended = _report(sh, card, sh.access_control.GrantResult(ends_at=ENDS, unconfirmed="Read timeout"))
+
+    assert client.chat_update.call_args.kwargs["text"].startswith(":warning: *Unconfirmed")
+    thread = client.chat_postMessage.call_args_list[0].kwargs["text"]
+    assert "could not confirm whether access was granted: Read timeout" in thread
+    assert "an earlier revoke of the same access stays scheduled, so access may end sooner" in thread
+    mock_extended.assert_called_once_with(client, [], card.subject, "C1", "1.5")
+
+
+def test_report_grant_outcome_shows_an_empty_unconfirmed_reason_as_unconfirmed(slack_helpers_module):
+    sh = slack_helpers_module
+    card = sh.RequestCard.for_request(_account_request(sh))
+
+    client, _ = _report(sh, card, sh.access_control.GrantResult(ends_at=ENDS, unconfirmed=""))
+
+    assert client.chat_update.call_args.kwargs["text"].startswith(":warning: *Unconfirmed")
+
+
+@pytest.mark.parametrize(("word", "shows_access"), [("Approved", True), ("Auto-approved", True), ("Granted", True), ("Failed", False)])
+def test_card_shows_access_reads_the_title(slack_helpers_module, word, shows_access):  # noqa: ANN001
+    sh = slack_helpers_module
+    message = {"blocks": [{"block_id": "title", "text": {"type": "mrkdwn", "text": f":x: *{word} · group g for* <@U>"}}]}
+    assert sh.card_shows_access(message) is shows_access
 
 
 def test_format_duration(slack_helpers_module):

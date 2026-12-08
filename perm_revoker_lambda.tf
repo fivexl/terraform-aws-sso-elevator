@@ -144,7 +144,10 @@ data "aws_iam_policy_document" "revoker" {
     actions = [
       "sso:ListAccountAssignments",
       "sso:DeleteAccountAssignment",
-      "sso:DescribeAccountAssignmentDeletionStatus"
+      "sso:DescribeAccountAssignmentDeletionStatus",
+      # A revoke that finds no assignment checks whether a grant is still creating it.
+      "sso:ListAccountAssignmentCreationStatus",
+      "sso:DescribeAccountAssignmentCreationStatus",
     ]
     resources = [
       "arn:aws:sso:::instance/*",
@@ -177,6 +180,7 @@ data "aws_iam_policy_document" "revoker" {
       "identitystore:ListGroups",
       "identitystore:DescribeGroup",
       "identitystore:ListGroupMemberships",
+      "identitystore:GetGroupMembershipId",
       "identitystore:DeleteGroupMembership"
     ]
     resources = ["*"]

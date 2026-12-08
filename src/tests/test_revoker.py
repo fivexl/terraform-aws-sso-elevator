@@ -3,7 +3,8 @@ and how revocations and expiry show on the request message."""
 
 import json
 import sys
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from unittest.mock import ANY, MagicMock, patch
 
 import botocore.exceptions
@@ -23,6 +24,13 @@ def revoker():
 
         yield revoker
     sys.modules.pop("revoker", None)
+
+
+GROUPS = [sso.GroupAssignment(group_name="g", group_id="g-1", user_principal_id=u, identity_store_id="d-1") for u in ("u-1", "u-2")]
+
+
+def _membership_ids(_client, _store, _group, user):  # noqa: ANN001, ANN202
+    return {"u-1": "m-1", "u-2": "m-2"}[user]
 
 
 def _discard_event() -> dict:
@@ -76,16 +84,14 @@ def test_account_revocation_loop_continues_after_slack_failure(revoker):
 
 
 def test_group_revocation_loop_continues_after_slack_failure(revoker):
-    assignments = [
-        sso.GroupAssignment(group_name="g", group_id="g-1", user_principal_id="u", membership_id=m, identity_store_id="d-1")
-        for m in ("m-1", "m-2")
-    ]
+    assignments = GROUPS
     slack_client = MagicMock()
     slack_client.chat_postMessage.side_effect = [RuntimeError("invalid_auth"), MagicMock()]
     with (
         patch.object(revoker.sso, "describe_sso_instance", return_value=MagicMock(identity_store_id="d-1")),
         patch.object(revoker.schedule, "get_scheduled_events", return_value=[]),
         patch.object(revoker.sso, "get_group_assignments", return_value=assignments),
+        patch.object(revoker.sso, "get_group_membership_id", side_effect=_membership_ids),
         patch.object(revoker.sso, "remove_user_from_group") as mock_remove,
         patch.object(revoker.s3, "log_operation"),
         patch.object(revoker.slack_helpers, "create_slack_mention_by_principal_id", return_value="@u"),
@@ -105,8 +111,9 @@ def test_group_revocation_loop_continues_after_slack_failure(revoker):
 
 def test_group_sweep_uses_the_identitystore_client_it_is_passed(revoker):
     """#224: the parameter used to be named apart from the module global, which silently won."""
-    assignment = sso.GroupAssignment(group_name="g", group_id="g-1", user_principal_id="u", membership_id="m-1", identity_store_id="d-1")
+    assignment = GROUPS[0]
     passed_client = MagicMock()
+    passed_client.get_group_membership_id.return_value = {"MembershipId": "m-1"}
     with (
         patch.object(revoker, "identitystore_client", MagicMock()) as global_client,
         patch.object(revoker.sso, "describe_sso_instance", return_value=MagicMock(identity_store_id="d-1")),
@@ -132,10 +139,7 @@ def test_group_sweep_uses_the_identitystore_client_it_is_passed(revoker):
 
 def _sweep(revoker, log_operation, slack_client=None, remove_side_effect=None):  # noqa: ANN001, ANN202
     """Runs one SSOElevatorScheduledRevocation invocation over two group and two account assignments."""
-    groups = [
-        sso.GroupAssignment(group_name="g", group_id="g-1", user_principal_id="u", membership_id=m, identity_store_id="d-1")
-        for m in ("m-1", "m-2")
-    ]
+    groups = GROUPS
     accounts = [
         sso.AccountAssignment(account_id=account_id, permission_set_arn="ps", principal_id="u", principal_type="USER")
         for account_id in ("111111111111", "222222222222")
@@ -146,6 +150,7 @@ def _sweep(revoker, log_operation, slack_client=None, remove_side_effect=None): 
         patch.object(revoker.sso, "describe_sso_instance", return_value=MagicMock(identity_store_id="d-1", arn="arn:instance")),
         patch.object(revoker.schedule, "get_scheduled_events", return_value=[]),
         patch.object(revoker.sso, "get_group_assignments", return_value=groups),
+        patch.object(revoker.sso, "get_group_membership_id", side_effect=_membership_ids),
         patch.object(revoker.sso, "get_account_assignment_information", return_value=accounts),
         patch.object(revoker.sso, "remove_user_from_group", side_effect=remove_side_effect) as mock_remove,
         patch.object(revoker.sso, "delete_account_assignment_and_wait_for_result") as mock_delete,
@@ -220,10 +225,9 @@ def test_sweep_still_raises_a_real_removal_failure(revoker):
         patch.object(
             revoker.sso,
             "get_group_assignments",
-            return_value=[
-                sso.GroupAssignment(group_name="g", group_id="g-1", user_principal_id="u", membership_id="m-1", identity_store_id="d-1")
-            ],
+            return_value=GROUPS[:1],
         ),
+        patch.object(revoker.sso, "get_group_membership_id", return_value="m-1"),
         patch.object(revoker.sso, "remove_user_from_group", side_effect=RuntimeError("AccessDenied")),
         patch.object(revoker.s3, "log_operation") as mock_log,
         pytest.raises(RuntimeError, match="AccessDenied"),
@@ -262,9 +266,7 @@ def _revoke_event(**overrides) -> events.RevokeEvent:  # noqa: ANN003
 def _group_revoke_event(**overrides) -> events.GroupRevokeEvent:  # noqa: ANN003
     fields = {
         "schedule_name": "s",
-        "group_assignment": sso.GroupAssignment(
-            group_name="admins", group_id="g-1", user_principal_id="u", membership_id="m-1", identity_store_id="d-1"
-        ),
+        "group_assignment": sso.GroupAssignment(group_name="admins", group_id="g-1", user_principal_id="u", identity_store_id="d-1"),
         "permission_duration": timedelta(hours=1),
         "channel_id": "C1",
         "message_ts": "100.1",
@@ -283,9 +285,12 @@ APPROVED_MESSAGE = {
 }
 
 
-def _revoke_account(revoker, slack_client, revoke_event, post_update_to_slack=True, audit_error=None):  # noqa: ANN001, ANN202
+def _revoke_account(revoker, slack_client, revoke_event, post_update_to_slack=True, audit_error=None, exists=True):  # noqa: ANN001, ANN202, PLR0913
     with (
-        patch.object(revoker.sso, "delete_account_assignment_and_wait_for_result", return_value=MagicMock(request_id="r")),
+        # A list gives each existence check its own answer.
+        patch.object(revoker.sso, "account_assignment_exists", side_effect=exists if isinstance(exists, list) else lambda *_: exists),
+        patch.object(revoker.sso, "account_assignment_creation_in_flight", return_value=False),
+        patch.object(revoker.sso, "delete_account_assignment_and_wait_for_result", return_value=MagicMock(request_id="r")) as mock_delete,
         patch.object(revoker.sso, "describe_permission_set", return_value=MagicMock()) as mock_ps,
         patch.object(revoker.s3, "log_operation", side_effect=audit_error),
         patch.object(revoker.schedule, "delete_schedule") as mock_delete_schedule,
@@ -297,10 +302,11 @@ def _revoke_account(revoker, slack_client, revoke_event, post_update_to_slack=Tr
             sso_client=MagicMock(),
             cfg=MagicMock(post_update_to_slack=post_update_to_slack, slack_channel_id="C1"),
             scheduler_client=MagicMock(),
+            schedule_create_client=MagicMock(),
             org_client=MagicMock(),
             slack_client=slack_client,
         )
-    return mock_delete_schedule
+    return SimpleNamespace(delete_schedule=mock_delete_schedule, delete=mock_delete)
 
 
 # #238: access is already gone when the audit write fails, so the rest of the revocation still runs.
@@ -309,9 +315,9 @@ def test_scheduled_revocation_ends_its_request_message_and_replies_in_thread(rev
     slack_client = MagicMock()
     slack_client.conversations_history.return_value = {"messages": [APPROVED_MESSAGE]}
 
-    mock_delete_schedule = _revoke_account(revoker, slack_client, _revoke_event(), post_update_to_slack=False, audit_error=audit_error)
+    mocks = _revoke_account(revoker, slack_client, _revoke_event(), post_update_to_slack=False, audit_error=audit_error)
 
-    mock_delete_schedule.assert_called_once_with(ANY, "s")
+    mocks.delete_schedule.assert_called_once_with(ANY, "s")
     update = slack_client.chat_update.call_args.kwargs
     assert update["ts"] == "100.1"
     assert update["text"] == ":lock: *Ended · ReadOnly → aft #222222222222 for* <@U_REQ>"
@@ -358,21 +364,9 @@ def test_scheduled_revocation_audits_the_source_of_its_request(revoker, revoke_e
 
 
 def test_scheduled_revocation_of_a_cli_grant_audits_cli_from_the_schedule_payload(revoker):
-    """End to end: the payload schedule_revoke_event writes is what the revoker records."""
+    """End to end: the payload create_revoke_schedule writes is what the revoker records."""
     client = MagicMock()
-    with (
-        patch.object(revoker.schedule, "cfg", MagicMock(revoker_function_name="revoker")),
-        patch.object(revoker.schedule, "get_and_delete_scheduled_revoke_event_if_already_exist", return_value=[]),
-    ):
-        revoker.schedule.schedule_revoke_event(
-            schedule_client=client,
-            permission_duration=timedelta(minutes=30),
-            user_account_assignment=_revoke_event().user_account_assignment,
-            channel_id="C1",
-            message_ts="100.1",
-            request_source="cli",
-            **_users(),
-        )
+    revoker.schedule.create_revoke_schedule(client, _revoke_event(request_source="cli"), revoker.schedule.revoke_ends_at(timedelta(0)))
     payload = json.loads(client.create_schedule.call_args.kwargs["Target"]["Input"])
     parsed = revoker.Event.model_validate(payload).root
 
@@ -395,7 +389,8 @@ def test_scheduled_group_revocation_ends_its_request_message(revoker, audit_erro
     slack_client = MagicMock()
     slack_client.conversations_history.return_value = {"messages": [APPROVED_MESSAGE]}
     with (
-        patch.object(revoker.sso, "remove_user_from_group"),
+        patch.object(revoker.sso, "get_group_membership_id", return_value="m-1"),
+        patch.object(revoker.sso, "remove_user_from_group") as mock_remove,
         patch.object(revoker.s3, "log_operation", side_effect=audit_error) as mock_log_operation,
         patch.object(revoker.schedule, "delete_schedule") as mock_delete_schedule,
     ):
@@ -408,38 +403,16 @@ def test_scheduled_group_revocation_ends_its_request_message(revoker, audit_erro
         )
 
     mock_delete_schedule.assert_called_once_with(ANY, "s")
+    assert mock_remove.call_args.args[1] == "m-1"
     assert mock_log_operation.call_args.kwargs["audit_entry"].request_source == "slack"
     assert slack_client.chat_update.call_args.kwargs["text"] == ":lock: *Ended · group admins for* <@U_REQ>"
     slack_client.chat_postMessage.assert_called_once_with(channel="C1", thread_ts="100.1", text="Access ended: removed from group admins")
 
 
-def test_scheduled_group_revocation_of_an_already_removed_membership_only_deletes_its_schedule(revoker):
-    """#212: two racing Approves can each schedule a revoke for one membership; the second finds it gone."""
-    slack_client = MagicMock()
-    gone = botocore.exceptions.ClientError({"Error": {"Code": "ResourceNotFoundException"}}, "DeleteGroupMembership")
-    event = _group_revoke_event()
-    with (
-        patch.object(revoker.sso, "remove_user_from_group", side_effect=gone),
-        patch.object(revoker.s3, "log_operation") as mock_log,
-        patch.object(revoker.schedule, "delete_schedule") as mock_delete,
-    ):
-        revoker.handle_scheduled_group_assignment_deletion(
-            group_revoke_event=event,
-            cfg=MagicMock(post_update_to_slack=True, slack_channel_id="C1"),
-            scheduler_client=MagicMock(),
-            slack_client=slack_client,
-            identitystore_client=MagicMock(),
-        )
-
-    mock_delete.assert_called_once_with(ANY, event.schedule_name)
-    mock_log.assert_not_called()
-    slack_client.chat_update.assert_not_called()
-    slack_client.chat_postMessage.assert_not_called()
-
-
 def test_scheduled_group_revocation_reraises_other_membership_errors(revoker):
     denied = botocore.exceptions.ClientError({"Error": {"Code": "AccessDeniedException"}}, "DeleteGroupMembership")
     with (
+        patch.object(revoker.sso, "get_group_membership_id", return_value="m-1"),
         patch.object(revoker.sso, "remove_user_from_group", side_effect=denied),
         patch.object(revoker.schedule, "delete_schedule") as mock_delete,
         pytest.raises(botocore.exceptions.ClientError),
@@ -705,3 +678,263 @@ def test_nightly_run_survives_a_pruning_failure(revoker):
         assert revoker.lambda_handler({"action": "sso_elevator_scheduled_revocation"}, None) is None
     accounts.assert_called_once()
     assert "AccessDenied" in log_exception.call_args.args[0]
+
+
+# ---------------------------------------------------------------------------
+# Revoking access that is not there, or not finished
+# ---------------------------------------------------------------------------
+
+
+def _request_message(state_word: str) -> dict:
+    """A request message in one state, as build_request_message renders it."""
+    import slack_helpers
+
+    request = slack_helpers.RequestForAccess(
+        permission_set_name="ReadOnly",
+        account_id="222222222222",
+        account_name="aft",
+        reason="testing revoker",
+        requester_slack_id="U_REQ",
+        permission_duration=timedelta(minutes=30),
+    )
+    card = slack_helpers.RequestCard.for_request(request)
+    state = {
+        "Approved": slack_helpers.RequestState.approved("Approved by <@U_APP>", slack_helpers.datetime.datetime.now(), auto=False),
+        "Failed": slack_helpers.RequestState.failed_with("Granting access failed"),
+        "Unconfirmed": slack_helpers.RequestState.unconfirmed("Approved by <@U_APP>", slack_helpers.datetime.datetime.now()),
+    }[state_word]
+    _, blocks = slack_helpers.build_request_message(card, state)
+    return {"ts": "100.1", "blocks": blocks}
+
+
+def test_revoke_rechecks_for_a_creation_that_finished_between_the_two_checks(revoker):
+    """Not found, then nothing in flight: the creation may have just finished, so the access is looked up again."""
+    slack_client = MagicMock()
+    slack_client.conversations_history.return_value = {"messages": [APPROVED_MESSAGE]}
+    mocks = _revoke_account(revoker, slack_client, _revoke_event(), post_update_to_slack=False, exists=[False, True])
+
+    mocks.delete.assert_called_once()
+    assert slack_client.chat_update.call_args.kwargs["text"].startswith(":lock: *Ended")
+
+
+def _run_revoke(revoker, revoke_event, slack_client, exists, in_flight):  # noqa: ANN001, ANN202
+    """One revoker run against live state: exists and in_flight answer the existence and in-flight checks."""
+    slack_client.conversations_history.return_value = {"messages": [APPROVED_MESSAGE]}
+    with (
+        patch.object(revoker.sso, "account_assignment_exists", return_value=exists),
+        patch.object(revoker.sso, "account_assignment_creation_in_flight", return_value=in_flight),
+        patch.object(revoker.sso, "delete_account_assignment_and_wait_for_result", return_value=MagicMock(request_id="r")) as mock_delete,
+        patch.object(revoker.sso, "describe_permission_set", return_value=MagicMock()) as mock_ps,
+        patch.object(revoker.s3, "log_operation_best_effort") as mock_log,
+        patch.object(revoker.schedule, "delete_schedule") as mock_delete_schedule,
+        patch.object(revoker.organizations, "describe_account", return_value=entities.aws.Account(id="222222222222", name="aft")),
+    ):
+        mock_ps.return_value.name = "ReadOnly"
+        create_client = MagicMock()
+        revoker.handle_scheduled_account_assignment_deletion(
+            revoke_event=revoke_event,
+            sso_client=MagicMock(),
+            cfg=MagicMock(post_update_to_slack=False),
+            scheduler_client=MagicMock(),
+            schedule_create_client=create_client,
+            org_client=MagicMock(),
+            slack_client=slack_client,
+        )
+    return SimpleNamespace(create=create_client.create_schedule, delete=mock_delete, delete_schedule=mock_delete_schedule, log=mock_log)
+
+
+def _rescheduled_event(create_schedule: MagicMock) -> events.RevokeEvent:
+    (call,) = create_schedule.call_args_list
+    target = json.loads(call.kwargs["Target"]["Input"])
+    assert target["action"] == "event_bridge_revoke"
+    return events.RevokeEvent.model_validate_json(target["revoke_event"])
+
+
+def test_revoke_reschedules_while_a_creation_is_still_in_flight(revoker):
+    """Provisioning can outlast the async retries, so the revoke checks again in 5 minutes instead of raising."""
+    slack_client = MagicMock()
+    before = datetime.now(timezone.utc)
+
+    run = _run_revoke(revoker, _revoke_event(), slack_client, exists=False, in_flight=True)
+
+    kwargs = run.create.call_args.kwargs
+    at = datetime.fromisoformat(kwargs["ScheduleExpression"][3:-1]).replace(tzinfo=timezone.utc)
+    assert before + timedelta(minutes=5) - timedelta(seconds=1) <= at <= datetime.now(timezone.utc) + timedelta(minutes=5)
+    again = _rescheduled_event(run.create)
+    assert again.schedule_name == kwargs["Name"] != "s"
+    assert again.model_dump(exclude={"schedule_name"}) == _revoke_event().model_dump(exclude={"schedule_name"})
+    run.delete.assert_not_called()
+    run.delete_schedule.assert_not_called()
+    run.log.assert_not_called()
+    slack_client.chat_update.assert_not_called()
+    slack_client.chat_postMessage.assert_not_called()
+
+
+def test_rescheduled_revoke_deletes_the_access_once_the_creation_succeeded(revoker):
+    first = _run_revoke(revoker, _revoke_event(), MagicMock(), exists=False, in_flight=True)
+    again = _rescheduled_event(first.create)
+
+    slack_client = MagicMock()
+    second = _run_revoke(revoker, again, slack_client, exists=True, in_flight=False)
+
+    second.delete.assert_called_once()
+    second.create.assert_not_called()
+    second.delete_schedule.assert_called_once_with(ANY, again.schedule_name)
+    assert second.log.call_args.args[0].error_message is None
+    assert slack_client.chat_update.call_args.kwargs["text"].startswith(":lock: *Ended")
+
+
+def test_rescheduled_revoke_finds_nothing_once_the_creation_failed(revoker):
+    first = _run_revoke(revoker, _revoke_event(), MagicMock(), exists=False, in_flight=True)
+    again = _rescheduled_event(first.create)
+
+    second = _run_revoke(revoker, again, MagicMock(), exists=False, in_flight=False)
+
+    second.delete.assert_not_called()
+    second.create.assert_not_called()
+    second.delete_schedule.assert_called_once_with(ANY, again.schedule_name)
+    assert second.log.call_args.args[0].error_message == "assignment not found at revoke time"
+
+
+@pytest.mark.parametrize(("state_word", "ends"), [("Approved", True), ("Failed", False), ("Unconfirmed", False)])
+def test_revoke_of_absent_access_audits_it_and_ends_only_an_approved_request(revoker, state_word, ends):
+    slack_client = MagicMock()
+    slack_client.conversations_history.return_value = {"messages": [_request_message(state_word)]}
+
+    with patch.object(revoker.s3, "log_operation_best_effort") as mock_log:
+        mocks = _revoke_account(revoker, slack_client, _revoke_event(), exists=False)
+
+    mocks.delete.assert_not_called()
+    mocks.delete_schedule.assert_called_once_with(ANY, "s")
+    entry = mock_log.call_args.args[0]
+    assert (entry.operation_type, entry.error_message, entry.request_id) == ("revoke", "assignment not found at revoke time", "NA")
+    replies = [c.kwargs["text"] for c in slack_client.chat_postMessage.call_args_list]
+    if ends:
+        assert slack_client.chat_update.call_args.kwargs["text"].startswith(":lock: *Ended")
+        assert replies == ["Access ended: ReadOnly removed from aft #222222222222 (it was already gone at revoke time)"]
+    else:
+        slack_client.chat_update.assert_not_called()
+        assert replies == ["Nothing to revoke: the access was not found at revoke time."]
+
+
+def test_group_revoke_of_absent_membership_audits_it_and_deletes_its_schedule(revoker):
+    """The membership is resolved at revoke time; a failed request keeps its state and gets a thread reply."""
+    slack_client = MagicMock()
+    slack_client.conversations_history.return_value = {"messages": [_request_message("Failed")]}
+    with (
+        patch.object(revoker.sso, "get_group_membership_id", return_value=None),
+        patch.object(revoker.sso, "remove_user_from_group") as mock_remove,
+        patch.object(revoker.s3, "log_operation") as mock_log,
+        patch.object(revoker.schedule, "delete_schedule") as mock_delete,
+    ):
+        revoker.handle_scheduled_group_assignment_deletion(
+            group_revoke_event=_group_revoke_event(),
+            cfg=MagicMock(post_update_to_slack=True, slack_channel_id="C1"),
+            scheduler_client=MagicMock(),
+            slack_client=slack_client,
+            identitystore_client=MagicMock(),
+        )
+
+    mock_remove.assert_not_called()
+    mock_delete.assert_called_once_with(ANY, "s")
+    assert mock_log.call_args.kwargs["audit_entry"].error_message == "assignment not found at revoke time"
+    slack_client.chat_update.assert_not_called()
+    slack_client.chat_postMessage.assert_called_once_with(
+        channel="C1", thread_ts="100.1", text="Nothing to revoke: the access was not found at revoke time."
+    )
+
+
+def test_revoke_whose_deletion_is_still_in_progress_at_the_deadline_raises(revoker, monkeypatch):
+    """The schedule stays and the card does not say Access ended; the async retries run the event again."""
+    monkeypatch.setattr(revoker.sso.time, "sleep", lambda _: None)
+    revoker.sso.start_deadline(None)
+    sso_client = MagicMock()
+    in_progress = {"Status": "IN_PROGRESS", "RequestId": "r", "TargetId": "222222222222", "TargetType": "AWS_ACCOUNT"}
+    in_progress |= {"PermissionSetArn": "ps", "PrincipalType": "USER", "PrincipalId": "u"}
+    sso_client.delete_account_assignment.return_value = {"AccountAssignmentDeletionStatus": in_progress}
+    sso_client.describe_account_assignment_deletion_status.return_value = {"AccountAssignmentDeletionStatus": in_progress}
+    slack_client = MagicMock()
+    with (
+        patch.object(revoker.sso, "account_assignment_exists", return_value=True),
+        patch.object(revoker.schedule, "delete_schedule") as mock_delete_schedule,
+        patch.object(revoker.s3, "log_operation") as mock_log,
+        pytest.raises(revoker.sso.errors.AccountAssignmentError),
+    ):
+        revoker.handle_scheduled_account_assignment_deletion(
+            revoke_event=_revoke_event(),
+            sso_client=sso_client,
+            cfg=MagicMock(),
+            scheduler_client=MagicMock(),
+            schedule_create_client=MagicMock(),
+            org_client=MagicMock(),
+            slack_client=slack_client,
+        )
+
+    mock_delete_schedule.assert_not_called()
+    mock_log.assert_not_called()
+    slack_client.chat_update.assert_not_called()
+
+
+def test_lambda_handler_sets_the_deadline_from_its_context(revoker):
+    with (
+        patch.object(revoker.config, "get_slack_secret", return_value="xoxb"),
+        patch.object(revoker.slack_sdk, "WebClient"),
+        patch.object(
+            revoker, "handle_discard_buttons_event", side_effect=lambda **_: setattr(revoker, "_seen", revoker.sso.seconds_left())
+        ),
+    ):
+        revoker.lambda_handler(_discard_event(), MagicMock(get_remaining_time_in_millis=lambda: 600_000))
+
+    assert 539 < revoker._seen <= 540  # noqa: PLR2004
+
+
+def _scheduled_group_revoke(user: str) -> events.ScheduledGroupRevokeEvent:
+    assignment = sso.GroupAssignment(group_name="renamed since", group_id="g-1", user_principal_id=user, identity_store_id="d-1")
+    return events.ScheduledGroupRevokeEvent(
+        action="event_bridge_group_revoke", revoke_event=_group_revoke_event(group_assignment=assignment)
+    )
+
+
+def test_sweep_keeps_a_membership_a_new_style_event_covers(revoker):
+    """Matching is group + user: the event carries no membership_id, and the group may have been renamed."""
+    with (
+        patch.object(revoker.sso, "describe_sso_instance", return_value=MagicMock(identity_store_id="d-1")),
+        patch.object(revoker.schedule, "get_scheduled_events", return_value=[_scheduled_group_revoke("u-1")]),
+        patch.object(revoker.sso, "get_group_assignments", return_value=GROUPS),
+        patch.object(revoker.sso, "get_group_membership_id", side_effect=_membership_ids),
+        patch.object(revoker.sso, "remove_user_from_group") as mock_remove,
+        patch.object(revoker.s3, "log_operation"),
+    ):
+        revoker.handle_sso_elevator_group_scheduled_revocation(
+            identitystore_client=MagicMock(),
+            sso_client=MagicMock(),
+            scheduler_client=MagicMock(),
+            cfg=MagicMock(post_update_to_slack=False),
+            slack_client=MagicMock(),
+            sweep_audit=revoker.SweepAudit(),
+        )
+
+    assert [c.args[1] for c in mock_remove.call_args_list] == ["m-2"]
+
+
+def test_inconsistency_check_flags_only_memberships_no_new_style_event_covers(revoker):
+    slack_client = MagicMock()
+    with (
+        patch.object(revoker.sso, "describe_sso_instance", return_value=MagicMock(identity_store_id="d-1")),
+        patch.object(revoker.schedule, "get_scheduled_events", return_value=[_scheduled_group_revoke("u-1")]),
+        patch.object(revoker.sso, "get_group_assignments", return_value=GROUPS),
+        patch.object(revoker.slack_helpers, "create_slack_mention_by_principal_id", side_effect=lambda sso_user_id, **_: sso_user_id),
+        patch.object(revoker.schedule, "get_event_bridge_rule"),
+        patch.object(revoker.schedule, "check_rule_expression_and_get_next_run", return_value="rate(1 day)"),
+    ):
+        revoker.check_on_groups_inconsistency(
+            identitystore_client=MagicMock(),
+            sso_client=MagicMock(),
+            scheduler_client=MagicMock(),
+            events_client=MagicMock(),
+            cfg=MagicMock(slack_channel_id="C1"),
+            slack_client=slack_client,
+        )
+
+    (posted,) = [c.kwargs["text"] for c in slack_client.chat_postMessage.call_args_list]
+    assert "for user u-2" in posted

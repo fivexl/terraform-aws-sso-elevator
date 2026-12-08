@@ -351,9 +351,17 @@ EOT
 }
 
 variable "lambda_timeout" {
-  description = "The amount of time your Lambda Function has to run in seconds."
+  description = <<EOT
+Timeout in seconds for the requester and revoker Lambdas. They wait for IAM Identity Center until 60 seconds
+before it: a grant still provisioning then is reported as such, and a revoke still running fails and is retried.
+EOT
   type        = number
-  default     = 30
+  default     = 600
+
+  validation {
+    condition     = var.lambda_timeout >= 120
+    error_message = "lambda_timeout must be at least 120 seconds: Elevator stops waiting for IAM Identity Center 60 seconds before the timeout and needs the rest to report the outcome."
+  }
 }
 
 variable "lambda_architecture" {

@@ -32,10 +32,18 @@ from errors import AmbiguousSSOUser, ShownOnRequest, SSOUserNotFound, handle_err
 logger = config.get_logger(service="main")
 
 session = boto3.Session()
-schedule_client = session.client("scheduler")
+# Only creates schedules, so it gets the one-attempt config.
+schedule_client = session.client("scheduler", config=config.SCHEDULER_CREATE_BOTO_CONFIG)
 org_client = session.client("organizations")
-sso_client = session.client("sso-admin")
-identity_store_client = session.client("identitystore")
+SLACK_ROUTE_CLIENTS = (
+    session.client("sso-admin", config=config.IDENTITY_CENTER_BOTO_CONFIG),
+    session.client("identitystore", config=config.IDENTITY_CENTER_BOTO_CONFIG),
+)
+CLI_ROUTE_CLIENTS = (
+    session.client("sso-admin", config=config.CLI_IDENTITY_CENTER_BOTO_CONFIG),
+    session.client("identitystore", config=config.CLI_IDENTITY_CENTER_BOTO_CONFIG),
+)
+sso_client, identity_store_client = SLACK_ROUTE_CLIENTS  # rebound per invocation by _use_route_clients
 s3_client = session.client("s3")
 ssm_client = session.client("ssm")
 
@@ -138,9 +146,29 @@ def _transient_aws_error_response() -> dict:
     return _cli_response(503, "Could not verify your request right now due to a transient AWS error. Please try again.")
 
 
+# The CLI waits synchronously behind API Gateway's 29 s integration limit. Polling stops here,
+# leaving time for the audit write, Slack calls and the response.
+CLI_RESPONSE_BUDGET_SECONDS = 20
+CLI_SLACK_TIMEOUT_SECONDS = 5
+SLACK_ROUTE_SLACK_TIMEOUT_SECONDS = 30  # WebClient's default
+
+
+def _use_route_clients(cli: bool) -> None:
+    """The CLI route gets short per-call timeouts; the Slack route's work runs after Slack's ack and can wait longer."""
+    global sso_client, identity_store_client  # noqa: PLW0603
+    access_control.use_route_clients(cli)
+    sso_client, identity_store_client = CLI_ROUTE_CLIENTS if cli else SLACK_ROUTE_CLIENTS
+    # Bolt copies app.client's timeout into each Slack request's client, so it is reset for that route too.
+    app.client.timeout = CLI_SLACK_TIMEOUT_SECONDS if cli else SLACK_ROUTE_SLACK_TIMEOUT_SECONDS
+
+
 def lambda_handler(event: str, context):  # noqa: ANN001, ANN201
-    if _is_cli_event(event):
+    cli = _is_cli_event(event)
+    _use_route_clients(cli)
+    if cli:
+        sso.start_deadline(context, CLI_RESPONSE_BUDGET_SECONDS)
         return handle_cli_access_request(event)
+    sso.start_deadline(context)
     slack_handler = SlackRequestHandler(app=app)
     return slack_handler.handle(event, context)
 
@@ -393,7 +421,7 @@ def handle_cli_access_request(event: dict) -> dict:  # noqa: PLR0911, PLR0912, P
         if rejection := slack_helpers.request_rejection(request):
             return _cli_response(400, f"{rejection}.")
 
-        decision, succeeded = process_access_request(request=request, requester=requester, client=app.client)
+        decision, succeeded, result = process_access_request(request=request, requester=requester, client=app.client)
 
         if not succeeded:
             logger.info("CLI request was refused", extra={"decision_reason": decision.reason.value})
@@ -406,7 +434,7 @@ def handle_cli_access_request(event: dict) -> dict:  # noqa: PLR0911, PLR0912, P
         return {
             "statusCode": 200,
             "headers": {"content-type": "application/json"},
-            "body": json.dumps({"ok": True, "message": "Request received and posted for approval in Slack."}),
+            "body": json.dumps({"ok": True, "message": _cli_success_message(result)}),
         }
     except ShownOnRequest as e:
         # The request's own Slack message and thread already show this failure.
@@ -430,6 +458,23 @@ def handle_cli_access_request(event: dict) -> dict:  # noqa: PLR0911, PLR0912, P
         except Exception:
             logger.exception("Failed to post the CLI access request error notification to Slack")
         return _cli_response(500, "An unexpected error occurred while processing the request.")
+
+
+def _cli_success_message(result: access_control.GrantResult | None) -> str:
+    if result is None:
+        return "Request received and posted for approval in Slack."
+    ends_at = f"{result.ends_at:%Y-%m-%d %H:%M} UTC"
+    if result.provisioning:
+        return (
+            "Access request approved. Identity Center is still provisioning it; "
+            f"it should be usable within a few minutes and will be revoked at {ends_at}."
+        )
+    if result.unconfirmed is not None:
+        return (
+            "Access request approved, but SSO Elevator could not confirm the grant; see the request's Slack thread. "
+            f"Any access it gave will be revoked at {ends_at}."
+        )
+    return f"Access granted until {ends_at}."
 
 
 def _max_allowed_minutes(cfg: config.Config) -> int:
@@ -734,7 +779,7 @@ def handle_button_click(body: dict, client: WebClient, context: BoltContext) -> 
 
     # Buttons go before the grant runs (#194 A2), so a later click has nothing to press. A click
     # already past them stops here once another took the request off Pending, so its Processing
-    # can't overwrite that click's result; one racing even this hits ConflictException (#212).
+    # can't overwrite that click's result. One racing even this may show Unconfirmed (#212).
     if slack_helpers.decided_elsewhere(client, payload.channel_id, payload.thread_ts):
         slack_helpers.post_thread_reply(client, payload.channel_id, payload.thread_ts, slack_helpers.already_decided_reply(approver.id))
         return None
@@ -743,9 +788,9 @@ def handle_button_click(body: dict, client: WebClient, context: BoltContext) -> 
         client, payload.channel_id, payload.thread_ts, card, slack_helpers.RequestState.processing(decided_by)
     )
 
-    replaced, grant_error = [], None
+    result, grant_error = None, None
     try:
-        replaced = access_control.execute_decision(
+        result = access_control.execute_decision(
             decision=decision,
             permission_set_name=request.permission_set_name,
             account_id=request.account_id,
@@ -760,11 +805,6 @@ def handle_button_click(body: dict, client: WebClient, context: BoltContext) -> 
             message_ts=payload.thread_ts,
         )
     except Exception as e:  # noqa: BLE001
-        if sso.is_grant_conflict(e):
-            # The racing grant owns the card; recolouring it here would paint its success red.
-            logger.warning(f"Another grant for this request is already running: {e}")
-            slack_helpers.post_thread_reply(client, payload.channel_id, payload.thread_ts, slack_helpers.grant_conflict_reply(approver.id))
-            return None
         grant_error = e
         logger.exception(f"execute_decision failed: {e}", extra={"decision": decision.dict()})
 
@@ -775,8 +815,7 @@ def handle_button_click(body: dict, client: WebClient, context: BoltContext) -> 
         card=card,
         decided_by=decided_by,
         auto=False,
-        duration=request.permission_duration,
-        replaced=replaced or [],
+        result=result,
         error=grant_error,
         dm_requester=dm_requester,
     )
@@ -802,14 +841,15 @@ def process_access_request(
     request: slack_helpers.RequestForAccess,
     requester: entities.slack.User,
     client: WebClient,
-) -> tuple[access_control.AccessRequestDecision, bool]:
+) -> tuple[access_control.AccessRequestDecision, bool, access_control.GrantResult | None]:
     """Decide on, post, and (for auto-approval) grant an access request, which
     _with_account_name has named and request_rejection has passed.
 
-    Shared by the Slack modal and the CLI. Returns the decision and whether the
-    request was granted or queued for approval: RequiresApproval with no
-    approver found in Slack keeps its reason yet queues nothing. Raises
-    ShownOnRequest when an auto-grant failed after the request was posted.
+    Shared by the Slack modal and the CLI. Returns the decision, whether the
+    request was granted or queued for approval (RequiresApproval with no
+    approver found in Slack keeps its reason yet queues nothing), and how an
+    auto-grant ended. Raises ShownOnRequest when an auto-grant failed after
+    the request was posted.
     """
     # Pinned to the CLI's verified identity, same as at approval time (#194 B4).
     eligibility_email = request.verified_email if request.request_source == "cli" and request.verified_email != "NA" else requester.email
@@ -864,9 +904,9 @@ def process_access_request(
 
     # Called for denials too: one that ends the request is audited as "declined".
     # Auto-grants run before the outcome is shown, so a failure is never reported as success.
-    replaced, grant_error = [], None
+    result, grant_error = None, None
     try:
-        replaced = access_control.execute_decision(
+        result = access_control.execute_decision(
             decision=decision,
             permission_set_name=request.permission_set_name,
             account_id=request.account_id,
@@ -891,12 +931,11 @@ def process_access_request(
             card=card,
             decided_by=slack_helpers.AUTO_APPROVAL_LABELS[decision.reason],
             auto=True,
-            duration=request.permission_duration,
-            replaced=replaced or [],
+            result=result,
             error=grant_error,
             dm_requester=dm_requester,
         )
-    return decision, not outcome.state.is_failed
+    return decision, not outcome.state.is_failed, result
 
 
 def _with_account_name(request: slack_helpers.RequestForAccess) -> slack_helpers.RequestForAccess:

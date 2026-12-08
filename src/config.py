@@ -29,6 +29,23 @@ logger = get_logger(service="config")
 # fails the restore instead of eating it. Everywhere else keeps botocore's defaults.
 FAST_FAIL_BOTO_CONFIG = botocore.config.Config(connect_timeout=1, read_timeout=2, retries={"total_max_attempts": 2})
 
+# sso-admin and identitystore clients: botocore's 60 s read timeout let one hung call outlast the grant's deadline.
+IDENTITY_CENTER_BOTO_CONFIG = botocore.config.Config(
+    connect_timeout=3, read_timeout=10, retries={"mode": "standard", "total_max_attempts": 3}
+)
+# Create calls get one attempt: a retry after a lost response could not tell "created" from "conflict".
+IDENTITY_CENTER_CREATE_BOTO_CONFIG = IDENTITY_CENTER_BOTO_CONFIG.merge(
+    botocore.config.Config(retries={"mode": "standard", "total_max_attempts": 1})
+)
+# The CLI route answers within API Gateway's 29 s limit, so each call gets one short attempt.
+CLI_IDENTITY_CENTER_BOTO_CONFIG = IDENTITY_CENTER_BOTO_CONFIG.merge(
+    botocore.config.Config(read_timeout=5, retries={"mode": "standard", "total_max_attempts": 1})
+)
+
+SCHEDULER_BOTO_CONFIG = botocore.config.Config(connect_timeout=2, read_timeout=5, retries={"mode": "standard", "total_max_attempts": 3})
+# One attempt: a retried CreateSchedule after a lost response fails as "already exists".
+SCHEDULER_CREATE_BOTO_CONFIG = SCHEDULER_BOTO_CONFIG.merge(botocore.config.Config(retries={"mode": "standard", "total_max_attempts": 1}))
+
 
 def is_snap_start_init() -> bool:
     # Lambda sets this both during snapshot init and after every restore.

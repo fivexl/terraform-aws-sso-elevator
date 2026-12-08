@@ -148,7 +148,7 @@ def test_slack_app_gets_its_secrets_from_ssm(main_module):
 
 def test_slack_auth_without_snap_start_keeps_default_timeouts(main_module):
     assert call("ssm") in main_module.session.client.call_args_list
-    assert all("config" not in kwargs for _, kwargs in main_module.session.client.call_args_list)
+    assert all("config" not in kwargs for args, kwargs in main_module.session.client.call_args_list if args == ("ssm",))
     assert main_module.WebClient.auth_test.call_args.args[0].timeout == main_module.WebClient().timeout
 
 
@@ -363,7 +363,7 @@ def test_handle_cli_access_request_accepts_caller_from_a_different_account(main_
     fake_requester = MagicMock(id="U_REQ", email="req@example.com")
     with (
         patch.object(main_module.slack_helpers, "get_user_by_email", return_value=fake_requester),
-        patch.object(main_module, "process_access_request", return_value=(MagicMock(), True)) as mock_process,
+        patch.object(main_module, "process_access_request", return_value=(MagicMock(), True, None)) as mock_process,
     ):
         result = main_module.handle_cli_access_request(event)
     mock_process.assert_called_once()
@@ -408,7 +408,7 @@ def test_handle_cli_access_request_succeeds_with_no_prior_account_assignment(mai
     fake_decision = SimpleNamespace(reason=main_module.access_control.DecisionReason.RequiresApproval)
     with (
         patch.object(main_module.slack_helpers, "get_user_by_email", return_value=fake_requester),
-        patch.object(main_module, "process_access_request", return_value=(fake_decision, True)) as mock_process,
+        patch.object(main_module, "process_access_request", return_value=(fake_decision, True, None)) as mock_process,
     ):
         result = main_module.handle_cli_access_request(event)
 
@@ -656,7 +656,7 @@ def test_handle_cli_access_request_accepts_wildcard_configured_account(main_modu
     fake_requester = MagicMock(id="U_REQ", email="req@example.com")
     with (
         patch.object(main_module.slack_helpers, "get_user_by_email", return_value=fake_requester),
-        patch.object(main_module, "process_access_request", return_value=(MagicMock(), True)),
+        patch.object(main_module, "process_access_request", return_value=(MagicMock(), True, None)),
     ):
         result = main_module.handle_cli_access_request(event)
     assert result["statusCode"] == 200
@@ -794,7 +794,7 @@ def test_handle_cli_access_request_respects_the_computed_max_duration_when_no_ov
     with (
         patch.object(main_module, "cfg", no_override_cfg),
         patch.object(main_module.slack_helpers, "get_user_by_email", return_value=fake_requester),
-        patch.object(main_module, "process_access_request", return_value=(MagicMock(), True)),
+        patch.object(main_module, "process_access_request", return_value=(MagicMock(), True, None)),
     ):
         result = main_module.handle_cli_access_request(at_max_event)
     assert result["statusCode"] == 200
@@ -839,7 +839,7 @@ def test_handle_cli_access_request_accepts_a_duration_not_exactly_matching_any_c
     with (
         patch.object(main_module.slack_helpers, "get_max_duration_block", return_value=restricted_options),
         patch.object(main_module.slack_helpers, "get_user_by_email", return_value=fake_requester),
-        patch.object(main_module, "process_access_request", return_value=(MagicMock(), True)),
+        patch.object(main_module, "process_access_request", return_value=(MagicMock(), True, None)),
     ):
         result = main_module.handle_cli_access_request(event)
 
@@ -859,7 +859,7 @@ def test_handle_cli_access_request_success_calls_process_access_request(main_mod
     fake_decision = SimpleNamespace(reason=main_module.access_control.DecisionReason.ApprovalNotRequired)
     with (
         patch.object(main_module.slack_helpers, "get_user_by_email", return_value=fake_requester) as mock_get_user,
-        patch.object(main_module, "process_access_request", return_value=(fake_decision, True)) as mock_process,
+        patch.object(main_module, "process_access_request", return_value=(fake_decision, True, None)) as mock_process,
     ):
         result = main_module.handle_cli_access_request(event)
 
@@ -882,6 +882,131 @@ def test_handle_cli_access_request_success_calls_process_access_request(main_mod
     assert result["statusCode"] == 200
 
 
+def test_handle_cli_access_request_reports_a_grant_still_provisioning_as_approved(main_module):
+    """API Gateway gives up at 29 s, so a grant still provisioning at the CLI deadline is a success, exit code 0."""
+    event = _cli_request_event(
+        body={"account": "111111111111", "permission_set": "FullOrgAdmin", "reason": "debugging", "duration": "60"},
+        user_arn="arn:aws:sts::111111111111:assumed-role/AWSReservedSSO_FullOrgAdmin_x/req@example.com",
+    )
+    decision = SimpleNamespace(reason=main_module.access_control.DecisionReason.SelfApproval)
+    ends_at = main_module.access_control.datetime.datetime(2026, 11, 19, 13, 0, tzinfo=main_module.access_control.datetime.timezone.utc)
+    result = main_module.access_control.GrantResult(ends_at=ends_at, provisioning=True)
+    with (
+        patch.object(main_module.slack_helpers, "get_user_by_email", return_value=MagicMock(id="U_REQ", email="req@example.com")),
+        patch.object(main_module, "process_access_request", return_value=(decision, True, result)),
+    ):
+        response = main_module.handle_cli_access_request(event)
+
+    assert response["statusCode"] == 200
+    assert json.loads(response["body"]) == {
+        "ok": True,
+        "message": "Access request approved. Identity Center is still provisioning it; "
+        "it should be usable within a few minutes and will be revoked at 2026-11-19 13:00 UTC.",
+    }
+
+
+@pytest.mark.parametrize(
+    ("result", "message"),
+    [
+        (None, "Request received and posted for approval in Slack."),
+        ({}, "Access granted until 2026-11-19 13:00 UTC."),
+        (
+            {"unconfirmed": "read timeout"},
+            (
+                "Access request approved, but SSO Elevator could not confirm the grant; see the request's Slack thread. "
+                "Any access it gave will be revoked at 2026-11-19 13:00 UTC."
+            ),
+        ),
+        (
+            {"unconfirmed": ""},
+            (
+                "Access request approved, but SSO Elevator could not confirm the grant; see the request's Slack thread. "
+                "Any access it gave will be revoked at 2026-11-19 13:00 UTC."
+            ),
+        ),
+    ],
+    ids=["sent to approvers", "granted", "unconfirmed", "unconfirmed without a reason"],
+)
+def test_handle_cli_access_request_says_how_the_request_ended(main_module, result, message):
+    event = _cli_request_event(
+        body={"account": "111111111111", "permission_set": "FullOrgAdmin", "reason": "debugging", "duration": "60"},
+        user_arn="arn:aws:sts::111111111111:assumed-role/AWSReservedSSO_FullOrgAdmin_x/req@example.com",
+    )
+    decision = SimpleNamespace(reason=main_module.access_control.DecisionReason.SelfApproval)
+    ends_at = main_module.access_control.datetime.datetime(2026, 11, 19, 13, 0, tzinfo=main_module.access_control.datetime.timezone.utc)
+    grant = None if result is None else main_module.access_control.GrantResult(ends_at=ends_at, **result)
+    with (
+        patch.object(main_module.slack_helpers, "get_user_by_email", return_value=MagicMock(id="U_REQ", email="req@example.com")),
+        patch.object(main_module, "process_access_request", return_value=(decision, True, grant)),
+    ):
+        response = main_module.handle_cli_access_request(event)
+
+    assert response["statusCode"] == 200
+    assert json.loads(response["body"]) == {"ok": True, "message": message}
+
+
+@pytest.fixture
+def route_clients(main_module, monkeypatch):  # noqa: ANN001, ANN201
+    """lambda_handler rebinds module-level clients; monkeypatch restores them after the test."""
+    for name in ("sso_client", "identitystore_client", "sso_create_client", "identitystore_create_client"):
+        monkeypatch.setattr(main_module.access_control, name, getattr(main_module.access_control, name))
+    for name in ("sso_client", "identity_store_client"):
+        monkeypatch.setattr(main_module, name, getattr(main_module, name))
+    monkeypatch.setattr(main_module.app.client, "timeout", 30)
+    return main_module
+
+
+def test_lambda_handler_gives_the_cli_route_short_client_timeouts_and_slack_the_patient_ones(route_clients):
+    main_module = route_clients
+    seen = {}
+
+    def record(route: str) -> None:
+        seen[route] = (main_module.sso_client, main_module.access_control.sso_create_client, main_module.app.client.timeout)
+
+    with (
+        patch.object(main_module, "handle_cli_access_request", side_effect=lambda _: record("cli")),
+        patch.object(main_module, "SlackRequestHandler") as mock_handler_cls,
+    ):
+        mock_handler_cls.return_value.handle.side_effect = lambda *_: record("slack")
+        main_module.lambda_handler({"httpMethod": "POST", "resource": main_module.CLI_ACCESS_REQUEST_PATH}, MagicMock())
+        main_module.lambda_handler({"httpMethod": "POST", "resource": "/access-requester"}, MagicMock())
+
+    access_control = main_module.access_control
+    assert seen["cli"] == (main_module.CLI_ROUTE_CLIENTS[0], access_control.CLI_ROUTE_CLIENTS[2], main_module.CLI_SLACK_TIMEOUT_SECONDS)
+    assert seen["slack"] == (main_module.SLACK_ROUTE_CLIENTS[0], access_control.SLACK_ROUTE_CLIENTS[2], 30)
+
+
+def test_cli_and_scheduler_boto_configs_are_bounded():
+    """A retried CreateSchedule after a lost response would fail as "already exists" and show a false Failed."""
+    import config
+
+    cli = config.CLI_IDENTITY_CENTER_BOTO_CONFIG
+    assert (cli.read_timeout, cli.retries["total_max_attempts"]) == (5, 1)
+    read, create = config.SCHEDULER_BOTO_CONFIG, config.SCHEDULER_CREATE_BOTO_CONFIG
+    assert (read.connect_timeout, read.read_timeout, create.connect_timeout, create.read_timeout) == (2, 5, 2, 5)
+    assert create.retries["total_max_attempts"] == 1
+
+
+def test_lambda_handler_gives_the_cli_route_20_seconds_and_slack_the_timeout_less_a_margin(route_clients):
+    """The budget follows the invocation route, not the request's source field."""
+    main_module = route_clients
+    context = MagicMock(get_remaining_time_in_millis=lambda: 600_000)
+    seen = {}
+    cli_event = {"httpMethod": "POST", "resource": main_module.CLI_ACCESS_REQUEST_PATH}
+    with (
+        patch.object(
+            main_module, "handle_cli_access_request", side_effect=lambda _: seen.setdefault("cli", main_module.sso.seconds_left())
+        ),
+        patch.object(main_module, "SlackRequestHandler") as mock_handler_cls,
+    ):
+        mock_handler_cls.return_value.handle.side_effect = lambda *_: seen.setdefault("slack", main_module.sso.seconds_left())
+        main_module.lambda_handler(cli_event, context)
+        main_module.lambda_handler({"httpMethod": "POST", "resource": "/access-requester"}, context)
+
+    assert 19 < seen["cli"] <= main_module.CLI_RESPONSE_BUDGET_SECONDS == 20  # noqa: PLR2004
+    assert 539 < seen["slack"] <= 540  # noqa: PLR2004
+
+
 def test_handle_cli_access_request_reports_denied_decisions_as_not_ok(main_module):
     """Regression test: process_access_request's return value used to be
     discarded entirely, so a request refused for a real policy reason
@@ -897,7 +1022,7 @@ def test_handle_cli_access_request_reports_denied_decisions_as_not_ok(main_modul
     fake_decision = SimpleNamespace(reason=main_module.access_control.DecisionReason.RequesterNotAllowed)
     with (
         patch.object(main_module.slack_helpers, "get_user_by_email", return_value=fake_requester),
-        patch.object(main_module, "process_access_request", return_value=(fake_decision, False)),
+        patch.object(main_module, "process_access_request", return_value=(fake_decision, False, None)),
     ):
         result = main_module.handle_cli_access_request(event)
 
@@ -924,7 +1049,7 @@ def test_handle_cli_access_request_reports_ok_false_when_requires_approval_finds
     fake_decision = SimpleNamespace(reason=main_module.access_control.DecisionReason.RequiresApproval)
     with (
         patch.object(main_module.slack_helpers, "get_user_by_email", return_value=fake_requester),
-        patch.object(main_module, "process_access_request", return_value=(fake_decision, False)),
+        patch.object(main_module, "process_access_request", return_value=(fake_decision, False, None)),
     ):
         result = main_module.handle_cli_access_request(event)
 
@@ -1225,6 +1350,11 @@ def _decision(main_module, reason, grant=False, approvers=frozenset()):  # noqa:
     )
 
 
+def _granted(main_module, **fields):  # noqa: ANN001, ANN003, ANN202
+    ends_at = main_module.access_control.datetime.datetime.now(main_module.access_control.datetime.timezone.utc)
+    return main_module.access_control.GrantResult(ends_at=ends_at + main_module.timedelta(hours=1), **fields)
+
+
 def _process(main_module, client, decision, execute=None, approvers=None):  # noqa: ANN001, ANN202
     """Runs process_access_request with AWS mocked; execute is execute_decision's side_effect."""
     with (
@@ -1233,7 +1363,9 @@ def _process(main_module, client, decision, execute=None, approvers=None):  # no
         patch.object(main_module.slack_helpers, "find_approvers_in_slack", return_value=approvers or ([], [])),
         patch.object(main_module.schedule, "schedule_discard_buttons_event") as mock_discard,
         patch.object(main_module.schedule, "schedule_approver_notification_event"),
-        patch.object(main_module.access_control, "execute_decision", side_effect=execute or (lambda **_: [])) as mock_execute,
+        patch.object(
+            main_module.access_control, "execute_decision", side_effect=execute or (lambda **_: _granted(main_module))
+        ) as mock_execute,
     ):
         requester = MagicMock(id="U_REQ", email="email@domen.com", real_name="Test User")
         request = _request(main_module, account_name="aft")
@@ -1270,9 +1402,9 @@ def test_process_access_request_shows_the_outcome_only_after_the_grant(main_modu
         assert not any("access granted" in t for t in _texts(client.chat_postMessage))
         assert kwargs["channel_id"] == "x"
         assert kwargs["message_ts"] == "123.456"
-        return []
+        return _granted(main_module)
 
-    (result, succeeded), _, _ = _process(main_module, client, decision, execute=_grant)
+    (result, succeeded, _), _, _ = _process(main_module, client, decision, execute=_grant)
 
     assert result is decision
     assert succeeded is True
@@ -1289,7 +1421,7 @@ def test_process_access_request_pings_the_requester_even_when_the_final_update_f
     client.chat_update.side_effect = RuntimeError("Slack is briefly unavailable")
     decision = _decision(main_module, main_module.access_control.DecisionReason.ApprovalNotRequired, grant=True)
 
-    (_, succeeded), _, _ = _process(main_module, client, decision)
+    (_, succeeded, _), _, _ = _process(main_module, client, decision)
 
     assert succeeded is True
     assert any(t.startswith("<@U_REQ> access granted") for t in _thread_replies(client))
@@ -1302,7 +1434,7 @@ def test_process_access_request_still_notifies_when_channel_membership_check_fai
     client.conversations_members.side_effect = RuntimeError("Slack is briefly unavailable")
     decision = _decision(main_module, main_module.access_control.DecisionReason.SelfApproval, grant=True)
 
-    (_, succeeded), _, _ = _process(main_module, client, decision)
+    (_, succeeded, _), _, _ = _process(main_module, client, decision)
 
     assert succeeded is True
     assert client.chat_update.call_args_list
@@ -1310,19 +1442,16 @@ def test_process_access_request_still_notifies_when_channel_membership_check_fai
     assert any(c.kwargs["channel"] == "U_REQ" for c in client.chat_postMessage.call_args_list)
 
 
-def test_process_access_request_shows_a_post_grant_failure_as_granted_not_scheduled(main_module):
-    """The assignment exists, so this is not Failed: the request says access is live."""
+def test_process_access_request_shows_a_grant_still_provisioning_as_granted(main_module):
     client = _slack_client()
     decision = _decision(main_module, main_module.access_control.DecisionReason.SelfApproval, grant=True)
 
-    def _post_grant_failure(**_kwargs):  # noqa: ANN202, ANN003
-        raise main_module.access_control.PostGrantError("throttled")
-
-    (_, succeeded), _, _ = _process(main_module, client, decision, execute=_post_grant_failure)
+    (_, succeeded, result), _, _ = _process(main_module, client, decision, execute=lambda **_: _granted(main_module, provisioning=True))
 
     assert succeeded is True
-    assert client.chat_update.call_args.kwargs["text"].startswith(":warning: *Granted")
-    assert "could not be scheduled: throttled" in _thread_replies(client)[0]
+    assert result.provisioning
+    assert client.chat_update.call_args.kwargs["text"].startswith(":hourglass_flowing_sand: *Granted")
+    assert "Identity Center is still provisioning it" in _thread_replies(client)[0]
 
 
 def _old_revoke_event(main_module):  # noqa: ANN001, ANN202
@@ -1352,30 +1481,13 @@ def test_process_access_request_marks_a_replaced_request_as_extended(main_module
     old_event = _old_revoke_event(main_module)
     decision = _decision(main_module, main_module.access_control.DecisionReason.SelfApproval, grant=True)
 
-    _process(main_module, client, decision, execute=lambda **_: [old_event])
+    _process(main_module, client, decision, execute=lambda **_: _granted(main_module, replaced=[old_event]))
 
     extended = next(c.kwargs for c in client.chat_update.call_args_list if c.kwargs["ts"] == "100.1")
     assert extended["channel"] == "C_OLD"
     assert extended["text"].startswith(":repeat: *Extended · FullOrgAdmin → aft #111111111111 for* <@U_REQ>")
     status = next(b for b in extended["blocks"] if b["block_id"] == "status")["elements"][0]["text"]
     assert status == "Approved by <@U_OLD_APPROVER> · extended by <https://x.slack.com/archives/C/p123456|newer request>"
-
-
-def test_process_access_request_marks_replaced_requests_extended_when_the_new_schedule_fails(main_module):
-    """The older schedules were deleted before the new one failed, so the older
-    request no longer ends when it says: it must still show Extended."""
-    client = _client_with_old_request()
-    old_event = _old_revoke_event(main_module)
-    decision = _decision(main_module, main_module.access_control.DecisionReason.SelfApproval, grant=True)
-
-    def _schedule_failed(**_kwargs):  # noqa: ANN202, ANN003
-        raise main_module.access_control.PostGrantError("throttled", [old_event])
-
-    _process(main_module, client, decision, execute=_schedule_failed)
-
-    assert client.chat_update.call_args_list[0].kwargs["text"].startswith(":warning: *Granted")
-    extended = next(c.kwargs for c in client.chat_update.call_args_list if c.kwargs["ts"] == "100.1")
-    assert extended["text"].startswith(":repeat: *Extended")
 
 
 def test_process_access_request_shows_an_audit_write_failure_as_approved_with_a_warning(main_module):
@@ -1386,9 +1498,9 @@ def test_process_access_request_shows_an_audit_write_failure_as_approved_with_a_
     decision = _decision(main_module, main_module.access_control.DecisionReason.SelfApproval, grant=True)
 
     def _audit_failed(**_kwargs):  # noqa: ANN202, ANN003
-        raise main_module.access_control.AuditWriteError("s3 down", [old_event])
+        return _granted(main_module, replaced=[old_event], warnings=["the audit record could not be written: s3 down"])
 
-    (_, succeeded), _, _ = _process(main_module, client, decision, execute=_audit_failed)
+    (_, succeeded, _), _, _ = _process(main_module, client, decision, execute=_audit_failed)
 
     assert succeeded is True
     assert client.chat_update.call_args_list[0].kwargs["text"].startswith(":white_check_mark: *Auto-approved")
@@ -1406,7 +1518,7 @@ def test_process_access_request_posts_pending_with_buttons_and_pings_approvers(m
         main_module, main_module.access_control.DecisionReason.RequiresApproval, approvers=frozenset(["approver@example.com"])
     )
 
-    (_, succeeded), mock_execute, mock_discard = _process(main_module, client, decision, approvers=([approver], []))
+    (_, succeeded, _), mock_execute, mock_discard = _process(main_module, client, decision, approvers=([approver], []))
 
     assert succeeded is True
     posted = client.chat_postMessage.call_args_list[0].kwargs
@@ -1426,7 +1538,7 @@ def test_process_access_request_reports_not_succeeded_when_requires_approval_fin
         main_module, main_module.access_control.DecisionReason.RequiresApproval, approvers=frozenset(["approver@example.com"])
     )
 
-    (result, succeeded), _, mock_discard = _process(main_module, client, decision, approvers=([], ["approver@example.com"]))
+    (result, succeeded, _), _, mock_discard = _process(main_module, client, decision, approvers=([], ["approver@example.com"]))
 
     assert result.reason == main_module.access_control.DecisionReason.RequiresApproval
     assert succeeded is False
@@ -1449,7 +1561,7 @@ def test_process_access_request_posts_refusals_as_failed(main_module, reason, st
     client = _slack_client()
     decision = _decision(main_module, main_module.access_control.DecisionReason[reason])
 
-    (_, succeeded), mock_execute, _ = _process(main_module, client, decision)
+    (_, succeeded, _), mock_execute, _ = _process(main_module, client, decision)
 
     assert succeeded is False
     posted = client.chat_postMessage.call_args_list[0].kwargs
@@ -1541,7 +1653,9 @@ def _click(main_module, body, client, execute=None, decision=None):  # noqa: ANN
         patch.object(main_module.slack_helpers, "get_user", side_effect=[APPROVER, REQUESTER]),
         patch.object(main_module.access_control, "get_requester_group_ids_if_needed", return_value=frozenset()) as mock_group_ids,
         patch.object(main_module.access_control, "make_decision_on_approve_request", return_value=decision) as mock_decide,
-        patch.object(main_module.access_control, "execute_decision", side_effect=execute or (lambda **_: [])) as mock_execute,
+        patch.object(
+            main_module.access_control, "execute_decision", side_effect=execute or (lambda **_: _granted(main_module))
+        ) as mock_execute,
     ):
         result = main_module.handle_button_click.__wrapped__(body=body, client=client, context={})
     return result, mock_execute, mock_decide, mock_group_ids
@@ -1564,19 +1678,17 @@ def _client_error(code: str, operation: str) -> botocore.exceptions.ClientError:
     return botocore.exceptions.ClientError({"Error": {"Code": code, "Message": "m"}}, operation)
 
 
-def test_handle_button_click_leaves_the_card_to_a_racing_grant_on_conflict(main_module):
-    """#212: the losing click of a double Approve must not paint the winner's request red."""
+def test_handle_button_click_shows_an_unconfirmed_grant_on_the_card(main_module):
+    """A conflict or lost response leaves the outcome unknown; the card says so instead of staying at Processing."""
     client = _slack_client()
 
-    def _conflict(**_kwargs):  # noqa: ANN202, ANN003
-        raise _client_error("ConflictException", "CreateAccountAssignment")
-
-    result, *_ = _click(main_module, _button_click_body(main_module), client, execute=_conflict)
+    result, *_ = _click(
+        main_module, _button_click_body(main_module), client, execute=lambda **_: _granted(main_module, unconfirmed="ConflictException")
+    )
 
     assert result is None
-    assert client.chat_update.call_count == 1  # Processing only, set before the grant ran
-    assert client.chat_update.call_args.kwargs["text"].startswith(":hourglass_flowing_sand: *Processing")
-    assert _thread_replies(client) == [main_module.slack_helpers.grant_conflict_reply("U_APPROVER")]
+    assert client.chat_update.call_args.kwargs["text"].startswith(":warning: *Unconfirmed · FullOrgAdmin → aft")
+    assert "could not confirm whether access was granted: ConflictException" in _thread_replies(client)[0]
 
 
 def test_handle_button_click_stops_when_another_click_already_decided_the_request(main_module):
@@ -1616,22 +1728,6 @@ def test_handle_button_click_reports_other_grant_errors_as_failures(main_module,
     assert _thread_replies(client) == [f"Granting access failed: {error}"]
 
 
-def test_handle_button_click_post_grant_error_is_not_a_conflict(main_module):
-    """A PostGrantError means this click's grant is live, whatever caused the later step to fail."""
-    client = _slack_client()
-
-    def _fail(**_kwargs):  # noqa: ANN202, ANN003
-        try:
-            raise _client_error("ConflictException", "CreateSchedule")
-        except botocore.exceptions.ClientError as e:
-            raise main_module.access_control.PostGrantError(str(e)) from e
-
-    _click(main_module, _button_click_body(main_module), client, execute=_fail)
-
-    assert client.chat_update.call_args.kwargs["text"].startswith(":warning:")
-    assert "could not be scheduled" in _thread_replies(client)[0]
-
-
 def test_handle_button_click_shows_approved_and_pings_the_requester(main_module):
     client = _slack_client()
 
@@ -1654,7 +1750,7 @@ def test_handle_button_click_strips_buttons_before_execute_decision_runs(main_mo
         early = client.chat_update.call_args.kwargs
         assert not any(b["block_id"] == "buttons" for b in early["blocks"])
         assert early["text"].startswith(":hourglass_flowing_sand: *Processing")
-        return []
+        return _granted(main_module)
 
     _click(main_module, _button_click_body(main_module), client, execute=_execute)
 

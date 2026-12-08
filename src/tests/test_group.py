@@ -2,7 +2,7 @@
 and the Approve/Discard click main.handle_button_click routes here by the request's kind."""
 
 import sys
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -15,6 +15,10 @@ REQUESTER = entities.slack.User(id="U_REQ", email="requester@example.com", real_
 APPROVER_1 = entities.slack.User(id="U_APP1", email="approver1@example.com", real_name="Approver One")
 APPROVER_2 = entities.slack.User(id="U_APP2", email="approver2@example.com", real_name="Approver Two")
 GROUP = entities.aws.SSOGroup(name="TestGroup", id="g-1234", description="test", identity_store_id="d-1234")
+
+
+def _granted(**_kwargs) -> access_control.GrantResult:  # noqa: ANN003
+    return access_control.GrantResult(ends_at=datetime.now(timezone.utc) + timedelta(hours=1))
 
 
 def _decision(reason: access_control.DecisionReason, grant: bool = False, approvers=frozenset()):  # noqa: ANN001, ANN202
@@ -65,9 +69,7 @@ def _submit(group_module, client, decision, approvers=([], []), execute=None, re
         patch.object(group_module.sso, "get_user_principal_id_by_email", return_value=("p-1", False)),
         patch.object(group_module.access_control, "make_decision_on_access_request", return_value=decision) as mock_decide,
         patch.object(group_module.access_control, "get_requester_group_ids_if_needed", return_value=frozenset()),
-        patch.object(
-            group_module.access_control, "execute_decision_on_group_request", side_effect=execute or (lambda **_: [])
-        ) as mock_exec,
+        patch.object(group_module.access_control, "execute_decision_on_group_request", side_effect=execute or _granted) as mock_exec,
         patch.object(group_module, "schedule") as mock_schedule,
     ):
         group_module.handle_request_for_group_access_submittion(body={}, ack=MagicMock(), client=client, context=MagicMock())
@@ -153,7 +155,7 @@ def test_group_self_approval_is_shown_as_auto_approved_after_the_grant(group_mod
     def _grant(**kwargs):  # noqa: ANN202, ANN003
         assert slack_client.chat_update.call_count == 0
         assert kwargs["message_ts"] == "1234567890.123456"
-        return []
+        return _granted()
 
     _submit(group_module, slack_client, decision, execute=_grant)
 
@@ -229,9 +231,7 @@ def _click(group_module, client, payload, decide=None, execute=None, group_ids=N
         patch.object(group_module.sso, "describe_group", return_value=GROUP),
         patch.object(group_module.access_control, "get_requester_group_ids_if_needed", side_effect=group_ids or (lambda *_: frozenset())),
         patch.object(group_module.access_control, "make_decision_on_approve_request", side_effect=decide or (lambda **_: approve)),
-        patch.object(
-            group_module.access_control, "execute_decision_on_group_request", side_effect=execute or (lambda **_: [])
-        ) as mock_exec,
+        patch.object(group_module.access_control, "execute_decision_on_group_request", side_effect=execute or _granted) as mock_exec,
     ):
         group_module.handle_group_button_click(payload=payload, client=client, context={"user_id": APPROVER_1.id})
     return mock_exec
@@ -253,7 +253,7 @@ def test_group_button_click_strips_buttons_then_shows_approved(group_module, sla
         early = slack_client.chat_update.call_args.kwargs
         assert not any(b["block_id"] == "buttons" for b in early["blocks"])
         assert kwargs["channel_id"] == "C_CHAN"
-        return []
+        return _granted()
 
     _click(group_module, slack_client, _payload(group_module), execute=_grant)
 
@@ -280,7 +280,7 @@ def test_group_button_click_shows_an_audit_write_failure_as_approved_with_a_warn
     """#238: the membership is live and scheduled; only the thread flags the missing audit record."""
 
     def _audit_failed(**_kwargs):  # noqa: ANN202, ANN003
-        raise access_control.AuditWriteError("s3 down", [])
+        return access_control.GrantResult(ends_at=_granted().ends_at, warnings=["the audit record could not be written: s3 down"])
 
     _click(group_module, slack_client, _payload(group_module), execute=_audit_failed)
 
@@ -295,17 +295,16 @@ def _client_error(code: str, operation: str) -> ClientError:
     return ClientError({"Error": {"Code": code, "Message": "m"}}, operation)
 
 
-def test_group_button_click_leaves_the_card_to_a_racing_grant_on_conflict(group_module, slack_client):
-    """#212: the losing click of a double Approve must not paint the winner's request red."""
+def test_group_button_click_shows_an_unconfirmed_grant_on_the_card(group_module, slack_client):
+    """A conflict or lost response leaves the outcome unknown; the card says so instead of staying at Processing."""
 
-    def _conflict(**_kwargs):  # noqa: ANN202, ANN003
-        raise _client_error("ConflictException", "CreateGroupMembership")
+    def _unconfirmed(**_kwargs):  # noqa: ANN202, ANN003
+        return access_control.GrantResult(ends_at=_granted().ends_at, unconfirmed="ConflictException")
 
-    _click(group_module, slack_client, _payload(group_module), execute=_conflict)
+    _click(group_module, slack_client, _payload(group_module), execute=_unconfirmed)
 
-    assert slack_client.chat_update.call_count == 1  # Processing only, set before the grant ran
-    assert slack_client.chat_update.call_args.kwargs["text"].startswith(":hourglass_flowing_sand: *Processing")
-    assert _thread_replies(slack_client) == [group_module.slack_helpers.grant_conflict_reply(APPROVER_1.id)]
+    assert slack_client.chat_update.call_args.kwargs["text"].startswith(":warning: *Unconfirmed · group TestGroup")
+    assert "could not confirm whether access was granted: ConflictException" in _thread_replies(slack_client)[0]
 
 
 def test_group_button_click_stops_when_another_click_already_decided_the_request(group_module, slack_client):
