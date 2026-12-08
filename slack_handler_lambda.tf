@@ -70,6 +70,9 @@ module "access_requester_slack_handler" {
       CONFIG_BUCKET_NAME                          = local.config_bucket_name
       CONFIG_S3_KEY                               = "config/approval-config.json"
       CACHE_ENABLED                               = var.cache_enabled
+      REQUESTER_TABLE_NAME                        = aws_dynamodb_table.requester.name
+      REQUESTER_FUNCTION_NAME                     = var.requester_lambda_name
+      REQUESTER_ALIAS_NAME                        = local.requester_alias_name
       # "" when unset, not a real null -- Lambda environment variables can't
       # carry one. src/config.py's config_bucket_kms_key_arn field uses the
       # same empty-string sentinel already established for
@@ -133,13 +136,15 @@ resource "aws_lambda_permission" "api_gateway" {
   source_arn    = each.value
 }
 
-# Bolt lazy listeners re-invoke the alias asynchronously; a retry would repeat their Slack posts
-# and grants. Standalone because the module applies maximum_retry_attempts only with
+# Deferred Slack runs re-invoke the alias asynchronously. No retries: a retry would only find its
+# item gone. Standalone because the module applies maximum_retry_attempts only with
 # create_async_event_config, and the alias submodule's async config can't target only the alias.
+# Events older than 4 minutes are dropped: their stored request would fail Slack's 5-minute window.
 resource "aws_lambda_function_event_invoke_config" "access_requester_live" {
-  function_name          = module.access_requester_slack_handler.lambda_function_name
-  qualifier              = module.access_requester_alias.lambda_alias_name
-  maximum_retry_attempts = 0
+  function_name                = module.access_requester_slack_handler.lambda_function_name
+  qualifier                    = module.access_requester_alias.lambda_alias_name
+  maximum_retry_attempts       = 0
+  maximum_event_age_in_seconds = 240
 }
 
 data "aws_iam_policy_document" "slack_handler" {
@@ -170,6 +175,16 @@ data "aws_iam_policy_document" "slack_handler" {
       "lambda:GetFunction"
     ]
     resources = ["${local.requester_lambda_arn}:${local.requester_alias_name}"]
+  }
+  # No GetItem, Query or Scan: a deferred Slack run reads its item by deleting it, so it runs once.
+  statement {
+    sid    = "RequesterTable"
+    effect = "Allow"
+    actions = [
+      "dynamodb:PutItem",
+      "dynamodb:DeleteItem",
+    ]
+    resources = [aws_dynamodb_table.requester.arn]
   }
   statement {
     effect = "Allow"

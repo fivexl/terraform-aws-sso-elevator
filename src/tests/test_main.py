@@ -203,7 +203,7 @@ def test_lambda_handler_does_not_treat_a_get_on_the_cli_resource_as_a_cli_reques
     """_is_cli_event checks the method, not just the resource path."""
     event = {"httpMethod": "GET", "resource": main_module.CLI_ACCESS_REQUEST_PATH}
     context = MagicMock()
-    with patch.object(main_module, "SlackRequestHandler") as mock_handler_cls:
+    with patch.object(main_module.lazy_runner, "SlackHandler") as mock_handler_cls:
         mock_handler_cls.return_value.handle.return_value = {"statusCode": 200}
         result = main_module.lambda_handler(event, context)
     mock_handler_cls.return_value.handle.assert_called_once_with(event, context)
@@ -221,7 +221,7 @@ def test_lambda_handler_routes_slack_events_to_bolt(main_module):
         "isBase64Encoded": False,
     }
     context = MagicMock()
-    with patch.object(main_module, "SlackRequestHandler") as mock_handler_cls:
+    with patch.object(main_module.lazy_runner, "SlackHandler") as mock_handler_cls:
         mock_handler_cls.return_value.handle.return_value = {"statusCode": 200}
         result = main_module.lambda_handler(event, context)
     mock_handler_cls.return_value.handle.assert_called_once_with(event, context)
@@ -965,7 +965,7 @@ def test_lambda_handler_gives_the_cli_route_short_client_timeouts_and_slack_the_
 
     with (
         patch.object(main_module, "handle_cli_access_request", side_effect=lambda _: record("cli")),
-        patch.object(main_module, "SlackRequestHandler") as mock_handler_cls,
+        patch.object(main_module.lazy_runner, "SlackHandler") as mock_handler_cls,
     ):
         mock_handler_cls.return_value.handle.side_effect = lambda *_: record("slack")
         main_module.lambda_handler({"httpMethod": "POST", "resource": main_module.CLI_ACCESS_REQUEST_PATH}, MagicMock())
@@ -997,14 +997,24 @@ def test_lambda_handler_gives_the_cli_route_20_seconds_and_slack_the_timeout_les
         patch.object(
             main_module, "handle_cli_access_request", side_effect=lambda _: seen.setdefault("cli", main_module.sso.seconds_left())
         ),
-        patch.object(main_module, "SlackRequestHandler") as mock_handler_cls,
+        patch.object(main_module.lazy_runner, "SlackHandler") as mock_handler_cls,
+        patch.object(
+            main_module.lazy_runner,
+            "run_deferred",
+            side_effect=lambda *_: seen.setdefault("deferred", (main_module.sso.seconds_left(), main_module.sso_client)),
+        ),
     ):
         mock_handler_cls.return_value.handle.side_effect = lambda *_: seen.setdefault("slack", main_module.sso.seconds_left())
         main_module.lambda_handler(cli_event, context)
         main_module.lambda_handler({"httpMethod": "POST", "resource": "/access-requester"}, context)
+        main_module.lambda_handler(cli_event, context)  # leaves the CLI route's clients bound
+        main_module.lambda_handler({"lazy_ref": "lazy#" + "0" * 32}, context)
 
     assert 19 < seen["cli"] <= main_module.CLI_RESPONSE_BUDGET_SECONDS == 20  # noqa: PLR2004
     assert 539 < seen["slack"] <= 540  # noqa: PLR2004
+    # A deferred run is Slack-route work: the Slack route's budget and clients.
+    assert 539 < seen["deferred"][0] <= 540  # noqa: PLR2004
+    assert seen["deferred"][1] is main_module.SLACK_ROUTE_CLIENTS[0]
 
 
 def test_handle_cli_access_request_reports_denied_decisions_as_not_ok(main_module):

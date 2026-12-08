@@ -10,7 +10,6 @@ import botocore.exceptions
 import slack_sdk.errors
 from pydantic import ValidationError
 from slack_bolt import Ack, App, BoltContext, BoltRequest, BoltResponse
-from slack_bolt.adapter.aws_lambda import SlackRequestHandler
 from slack_bolt.authorization import AuthorizeResult
 from slack_sdk import WebClient
 from slack_sdk.signature import SignatureVerifier
@@ -22,6 +21,7 @@ import cli_proof
 import config
 import entities
 import group
+import lazy_runner
 import organizations
 import s3
 import schedule
@@ -88,8 +88,15 @@ app = App(
     authorize=authorize_with_current_token,
     request_verification_enabled=False,
     before_authorize=verify_slack_signature,
-    # Logger removed to avoid pickle errors with lazy listeners in Lambda
-    # Slack Bolt will use its own default logger instead
+)
+
+lazy = lazy_runner.StoredLazyRunner(
+    dynamodb=session.client("dynamodb", config=lazy_runner.ACK_BOTO_CONFIG),
+    deferred_dynamodb=session.client("dynamodb", config=lazy_runner.DEFERRED_BOTO_CONFIG),
+    lambda_client=session.client("lambda", config=lazy_runner.ACK_BOTO_CONFIG),
+    table_name=cfg.requester_table_name,
+    function_name=f"{cfg.requester_function_name}:{cfg.requester_alias_name}",
+    signing_secret=lambda: slack_auth.signing_secret,
 )
 
 
@@ -111,6 +118,7 @@ def restore_after_snapshot() -> None:
     never served with the snapshot's empty config or secrets."""
     config.refresh_config()
     load_slack_auth(fail_fast=True)
+    lazy.warm()
 
 
 if config.is_snap_start_init():
@@ -168,8 +176,14 @@ def lambda_handler(event: str, context):  # noqa: ANN001, ANN201
     if cli:
         sso.start_deadline(context, CLI_RESPONSE_BUDGET_SECONDS)
         return handle_cli_access_request(event)
+    # A deferred run is the Slack route's work, so it gets the Slack route's clients and budget.
     sso.start_deadline(context)
-    slack_handler = SlackRequestHandler(app=app)
+    if "lazy_ref" in event:
+        return lazy_runner.run_deferred(app, lazy, event)
+    if lazy_runner.carries_deferred_marker(event):
+        logger.warning("Refused a Slack-route request carrying the deferred marker: a stored body replayed")
+        return {"statusCode": 401, "body": json.dumps({"error": "invalid request"})}
+    slack_handler = lazy_runner.SlackHandler(app=app, runner=lazy)
     return slack_handler.handle(event, context)
 
 
@@ -578,7 +592,6 @@ def build_initial_form_handler(
             raise
 
         logger.info(f"Showing initial form for {view_class.__name__}")
-        logger.debug("Request body", extra={"body": body})
         trigger_id = body["trigger_id"]
         user_id = body.get("user", {}).get("id")
         callback_id = view_class.CALLBACK_ID
