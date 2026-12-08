@@ -572,18 +572,12 @@ def report_grant_outcome(  # noqa: PLR0913
 
 
 def already_decided_reply(approver_slack_id: str) -> str:
-    return f"<@{approver_slack_id}> this request was already decided by another click, see its status above."
+    return f"<@{approver_slack_id}> this request was already decided, see its status above."
 
 
-def decided_elsewhere(client: WebClient, channel_id: str, ts: str) -> bool:
-    """Whether another click already took the request off Pending (#212). Checked before painting
-    Processing, which could otherwise land on top of that click's final state. Unreadable counts as pending."""
-    try:
-        message = get_message_from_timestamp(channel_id, ts, client)
-    except Exception as e:
-        logger.exception(f"Failed to re-read request message {ts}, treating it as still pending: {e}")
-        return False
-    return message is not None and not any(b.get("block_id") == "buttons" for b in message.get("blocks") or [])
+def shows_decision(message: dict) -> bool:
+    """Whether a request message has lost its buttons: Processing or decided."""
+    return not any(get_block_id(b) == "buttons" for b in message.get("blocks") or [])
 
 
 def discard_request(  # noqa: PLR0913

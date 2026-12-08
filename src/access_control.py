@@ -394,11 +394,15 @@ def _grant_revoke_first(
     revoke_event: RevokeEvent | GroupRevokeEvent,
     grant: Callable[[], bool],
     audit: Callable[..., Exception | None],
+    start_granting: Callable[[], None] | None,
 ) -> GrantResult:
     """Schedules the revoke, then grants: no failure can leave access live without a revoke. grant() returns
     False while still provisioning and raises sso.GrantRejected when nothing was granted; any other error
-    leaves the outcome unknown. Only a confirmed grant replaces older revokes of the same access."""
+    leaves the outcome unknown. Only a confirmed grant replaces older revokes of the same access.
+    start_granting, a click's lock, runs first; once it returns, no other click may take the request."""
     ends_at = schedule.revoke_ends_at(revoke_event.permission_duration)
+    if start_granting is not None:
+        start_granting()
     schedule.create_revoke_schedule(schedule_create_client, revoke_event, ends_at)
     try:
         done = grant()
@@ -452,10 +456,12 @@ def execute_decision(  # noqa: PLR0913
     verified_user_id: str,
     channel_id: str,
     message_ts: str,
+    start_granting: Callable[[], None] | None,
 ) -> GrantResult | None:
     """Grants the access. Returns None when the decision grants nothing (auditing a
     denial that ends the request as "declined"), else how the grant ended. A failure,
-    which leaves nothing granted, is audited as "incomplete" and re-raised."""
+    which leaves nothing granted, is audited as "incomplete" and re-raised.
+    start_granting: the click lock's, run just before the revoke is scheduled; None without a click."""
     logger.info("Executing decision")
     if not decision.grant:
         if _ends_request(decision):
@@ -563,7 +569,7 @@ def execute_decision(  # noqa: PLR0913
             request_id = status.request_id
             return sso.AccountAssignmentStatus.is_ready(status)
 
-        return _grant_revoke_first(revoke_event, grant, audit)
+        return _grant_revoke_first(revoke_event, grant, audit, start_granting)
     except Exception as e:
         audit("incomplete", str(e))
         raise
@@ -579,6 +585,7 @@ def execute_decision_on_group_request(  # noqa: PLR0913
     identity_store_id: str,
     channel_id: str,
     message_ts: str,
+    start_granting: Callable[[], None] | None,
 ) -> GrantResult | None:
     """Same contract as execute_decision, for group membership."""
     logger.info("Executing decision")
@@ -658,7 +665,7 @@ def execute_decision_on_group_request(  # noqa: PLR0913
             membership_id = sso.grant_group_membership(identitystore_create_client, identitystore_client, group_assignment)
             return True
 
-        return _grant_revoke_first(revoke_event, grant, audit)
+        return _grant_revoke_first(revoke_event, grant, audit, start_granting)
     except Exception as e:
         audit("incomplete", str(e))
         raise

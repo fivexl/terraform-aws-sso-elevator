@@ -706,7 +706,7 @@ def handle_discard_buttons_event(
     if message is None:
         logger.warning("Message was not found", extra={"event": event})
         return
-    if not any(slack_helpers.get_block_id(block) == "buttons" for block in message.get("blocks") or []):
+    if slack_helpers.shows_decision(message):
         logger.info("Buttons were not found", extra={"event": event})
         return
 

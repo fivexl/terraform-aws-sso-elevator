@@ -18,6 +18,7 @@ from slack_sdk.web.slack_response import SlackResponse
 import access_control
 import cli_auth
 import cli_proof
+import click_lock
 import config
 import entities
 import group
@@ -709,7 +710,7 @@ app.shortcut("request_for_group_membership")(
 
 
 @handle_errors
-def handle_button_click(body: dict, client: WebClient, context: BoltContext) -> SlackResponse | None:  # noqa: ARG001, PLR0911
+def handle_button_click(body: dict, client: WebClient, context: BoltContext) -> SlackResponse | None:  # noqa: ARG001, PLR0911, PLR0912, PLR0915
     logger.info("Handling button click")
     try:
         payload = slack_helpers.ButtonClickedPayload.model_validate(body)
@@ -742,8 +743,19 @@ def handle_button_click(body: dict, client: WebClient, context: BoltContext) -> 
     card = slack_helpers.RequestCard.from_message(payload.message, slack_helpers.request_subject(request), requester.id)
 
     if payload.action == entities.ApproverAction.Discard:
+        lock = click_lock.claim(client, payload.channel_id, payload.thread_ts, approver.id)
+        if lock is None:
+            return None
+        try:
+            discarded = slack_helpers.discard_request(
+                client, payload.channel_id, payload.thread_ts, card, approver.id, requester.id, dm_requester
+            )
+            if discarded:
+                lock.finish()
+        finally:
+            lock.release()
         # Audited only once Slack shows Discarded, like revoker's Expired.
-        if slack_helpers.discard_request(client, payload.channel_id, payload.thread_ts, card, approver.id, requester.id, dm_requester):
+        if discarded:
             s3.log_operation_best_effort(
                 s3.AuditEntry(
                     account_id=request.account_id,
@@ -790,48 +802,55 @@ def handle_button_click(body: dict, client: WebClient, context: BoltContext) -> 
             thread_ts=payload.thread_ts,
         )
 
-    # Buttons go before the grant runs (#194 A2), so a later click has nothing to press. A click
-    # already past them stops here once another took the request off Pending, so its Processing
-    # can't overwrite that click's result. One racing even this may show Unconfirmed (#212).
-    if slack_helpers.decided_elsewhere(client, payload.channel_id, payload.thread_ts):
-        slack_helpers.post_thread_reply(client, payload.channel_id, payload.thread_ts, slack_helpers.already_decided_reply(approver.id))
+    # A click already past the buttons stops here while another holds the request (#212). Buttons
+    # still go before the grant runs (#194 A2); a crash after that leaves the requester to resubmit.
+    lock = click_lock.claim(client, payload.channel_id, payload.thread_ts, approver.id)
+    if lock is None:
         return None
     decided_by = slack_helpers.approved_by(approver.id)
-    slack_helpers.update_request_message(
-        client, payload.channel_id, payload.thread_ts, card, slack_helpers.RequestState.processing(decided_by)
-    )
-
     result, grant_error = None, None
     try:
-        result = access_control.execute_decision(
-            decision=decision,
-            permission_set_name=request.permission_set_name,
-            account_id=request.account_id,
-            permission_duration=request.permission_duration,
-            approver=approver,
-            requester=requester,
-            reason=request.reason,
-            request_source=request.request_source,
-            verified_arn=request.verified_arn,
-            verified_user_id=request.verified_user_id,
-            channel_id=payload.channel_id,
-            message_ts=payload.thread_ts,
+        slack_helpers.update_request_message(
+            client, payload.channel_id, payload.thread_ts, card, slack_helpers.RequestState.processing(decided_by)
         )
-    except Exception as e:  # noqa: BLE001
-        grant_error = e
-        logger.exception(f"execute_decision failed: {e}", extra={"decision": decision.dict()})
-
-    slack_helpers.report_grant_outcome(
-        client,
-        channel_id=payload.channel_id,
-        ts=payload.thread_ts,
-        card=card,
-        decided_by=decided_by,
-        auto=False,
-        result=result,
-        error=grant_error,
-        dm_requester=dm_requester,
-    )
+        try:
+            result = access_control.execute_decision(
+                decision=decision,
+                permission_set_name=request.permission_set_name,
+                account_id=request.account_id,
+                permission_duration=request.permission_duration,
+                approver=approver,
+                requester=requester,
+                reason=request.reason,
+                request_source=request.request_source,
+                verified_arn=request.verified_arn,
+                verified_user_id=request.verified_user_id,
+                channel_id=payload.channel_id,
+                message_ts=payload.thread_ts,
+                start_granting=lock.start_granting,
+            )
+        except click_lock.LockLost as e:
+            # The click that took the request over owns its card.
+            logger.warning(f"Another click took this request before the grant: {e}")
+            return None
+        except Exception as e:  # noqa: BLE001
+            grant_error = e
+            logger.exception(f"execute_decision failed: {e}", extra={"decision": decision.dict()})
+        # Reported while the claim is held: a failure before the grant gives it back, and the next
+        # click must not get it until this Failed is shown, or Failed could land on its Approved.
+        slack_helpers.report_grant_outcome(
+            client,
+            channel_id=payload.channel_id,
+            ts=payload.thread_ts,
+            card=card,
+            decided_by=decided_by,
+            auto=False,
+            result=result,
+            error=grant_error,
+            dm_requester=dm_requester,
+        )
+    finally:
+        lock.end()
     return None
 
 
@@ -932,6 +951,7 @@ def process_access_request(
             verified_user_id=request.verified_user_id,
             channel_id=cfg.slack_channel_id,
             message_ts=ts,
+            start_granting=None,  # no click, so no lock
         )
     except Exception as e:  # noqa: BLE001
         grant_error = e

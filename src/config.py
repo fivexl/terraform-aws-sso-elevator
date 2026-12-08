@@ -200,6 +200,9 @@ class Config(BaseSettings):
 
     # The requester's DynamoDB table (dynamodb.tf). Only the requester sets it.
     requester_table_name: str = ""
+    # The requester's Lambda timeout (lambda_timeout), after which click_lock treats a claim as abandoned.
+    # Python's Lambda context does not expose it. Unset errs long: Lambda's 900 s maximum.
+    lambda_timeout: int = 900
 
     log_level: str = "INFO"
     statements: frozenset[Statement]

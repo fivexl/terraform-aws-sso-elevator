@@ -8,7 +8,7 @@
 - **EventBridge Scheduler** one-time schedules (group `schedule_group_name`). Each grant gets one that revokes it. Each pending request gets a reminder for approvers and an expiry that removes the Approve/Discard buttons after `request_expiration_hours`.
 - **EventBridge rules** that start the revoker on `schedule_expression` (revocation sweep, default nightly at 23:00 UTC) and `schedule_expression_for_check_on_inconsistency` (warning only, default every 2 hours).
 - **Config bucket** (`config_s3_bucket_name` output): the approval rules (`config/approval-config.json`, written by Terraform) and the requester's cache. Approval rules live here rather than in Lambda environment variables because those are capped at 4 KB in total, which large rule sets exceed.
-- **DynamoDB table** named after `requester_lambda_name`: short-lived requester state, such as [deferred Slack runs](#deferred-slack-runs).
+- **DynamoDB table** named after `requester_lambda_name`: requester state: [deferred Slack runs](#deferred-slack-runs) and the [click lock](#click-lock).
 - **Audit bucket** ([audit.md](audit.md)).
 - **SSM parameters** holding the Slack bot token and signing secret ([slack.md](slack.md)).
 
@@ -60,6 +60,17 @@ With `aws_sns_topic_subscription_email` set, a deferred run sends its event to t
 `channel_id` and `message_ts` are present for a button click only. The requester's logs name each run by the last 8 characters of `lazy_ref`. The requester cannot read an item without deleting it, since it has no read access to the table, and the item is gone once its run starts or its hour is up. A run that cannot delete its item, including when DynamoDB's answer is lost, fails, so its reference reaches the topic rather than being dropped as already run. Revoker and attribute-syncer dead-letter messages are unchanged.
 
 At DEBUG, Slack Bolt logs every incoming Slack request in full, including the verification token and response URLs. `log_level` does not reach Bolt's logger, but a DEBUG root logger does, such as Lambda's own application log level set to DEBUG. Use that only briefly, and only where the logs are as protected as the Slack secrets.
+
+## Click Lock
+
+Two clicks on the same request can run at once in different Lambda containers: two Approves, or an Approve and a Discard. A lock item per request message, `request#<channel id>#<message ts>`, lets only one of them decide. Only conditional writes change it, and it expires after 7 days.
+
+- Approve takes the lock after the approval rules permit the approver. Discard takes it before updating the request message.
+- The lock is `claimed` while the request message changes to Processing and the requester's Identity Center user is resolved. It turns `granting` just before the revoke is scheduled, and `done` when the grant ends or the request shows Discarded. Marking it `done` is tried twice.
+- A click that wins the lock then reads the request message. If its buttons are gone (Processing, Expired, Discarded, Approved or Failed), the lock turns `done` and the click grants nothing. The revoker expires requests without the lock, and Lambda can run a queued click up to 4 minutes late, so the lock alone cannot stop an Approve on an Expired request. If the message cannot be read or is not found, the lock is given back and the clicker is asked to try again.
+- A click that finds the lock held, or the request already decided, replies "this request was already decided". A `granting` or `done` lock is never taken over. A `claimed` lock older than `lambda_timeout` plus a minute, and at least 5 minutes old, belongs to a run that died; the next click takes it over. A queued Approve can still reach a Discard's lock after that, if the Discard's `done` write failed, because its user and group lookups run before it claims; the card check after the claim stops it.
+- A run that stops before the grant gives the lock back, so a failed Discard leaves the buttons usable. A failed Approve gives it back only after the request shows Failed, so its Failed cannot land on another click's Approved. A run that dies after showing Processing leaves no buttons; the requester submits again.
+- If DynamoDB fails, the click gets the ephemeral "Could not process your click right now, please try again" and the request stays Pending.
 
 ## Outage Behaviour
 

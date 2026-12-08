@@ -292,30 +292,17 @@ def _approved_blocks(sh) -> list[dict]:  # noqa: ANN001
     return sh.build_request_message(card, sh.RequestState.approved(sh.approved_by("U_APPROVER"), ENDS, auto=False))[1]
 
 
-@pytest.mark.parametrize(
-    ("history", "expected"),
-    [
-        ("pending", False),
-        ("approved", True),
-        ("missing", False),  # deleted or unreadable: the click goes ahead as before
-    ],
-)
-def test_decided_elsewhere_reads_whether_the_request_still_shows_its_buttons(slack_helpers_module, history, expected):
+@pytest.mark.parametrize(("blocks", "expected"), [("pending", False), ("processing", True), ("approved", True), ("expired", True)])
+def test_shows_decision_reads_whether_the_request_still_shows_its_buttons(slack_helpers_module, blocks, expected):
     sh = slack_helpers_module
-    blocks = {
-        "pending": sh.build_request_message(sh.RequestCard.for_request(_account_request(sh)), sh.RequestState.pending())[1],
+    card = sh.RequestCard.for_request(_account_request(sh))
+    cards = {
+        "pending": sh.build_request_message(card, sh.RequestState.pending())[1],
+        "processing": sh.build_request_message(card, sh.RequestState.processing(sh.approved_by("U_APPROVER")))[1],
         "approved": _approved_blocks(sh),
+        "expired": sh.build_request_message(card, sh.RequestState.expired(timedelta(hours=1)))[1],
     }
-    client = MagicMock()
-    messages = [{"ts": "1.5", "blocks": blocks[history]}] if history in blocks else []
-    client.conversations_history.return_value = {"messages": messages}
-    assert sh.decided_elsewhere(client, "C1", "1.5") is expected
-
-
-def test_decided_elsewhere_treats_a_failed_read_as_still_pending(slack_helpers_module):
-    client = MagicMock()
-    client.conversations_history.side_effect = RuntimeError("ratelimited")
-    assert slack_helpers_module.decided_elsewhere(client, "C1", "1.5") is False
+    assert sh.shows_decision({"ts": "1.5", "blocks": cards[blocks]}) is expected
 
 
 def test_mark_requests_extended_skips_the_newer_requests_own_message(slack_helpers_module):

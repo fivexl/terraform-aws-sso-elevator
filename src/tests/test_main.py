@@ -16,6 +16,7 @@ from unittest.mock import MagicMock, call, patch
 import botocore.exceptions
 import pytest
 
+from .fake_dynamodb import FakeTable
 from .proof_helpers import SESSION_TOKEN, SIGNATURE, make_body, proof_query
 
 # STS identity per proof nonce: _cli_request_event registers it, the fixture's fake STS returns it.
@@ -61,6 +62,7 @@ def main_module():
     (req@example.com); the account/permission-set catalogs come from the fakes above."""
     sys.modules.pop("main", None)
     sys.modules.pop("group", None)
+    sys.modules.pop("click_lock", None)
     sys.modules.pop("cli_auth", None)
 
     with (
@@ -100,6 +102,8 @@ def main_module():
             patch.object(main.organizations, "get_accounts_from_config_with_cache", side_effect=_fake_accounts_from_config),
             patch.object(main.sso, "get_permission_sets_from_config_with_cache", side_effect=_fake_permission_sets_from_config),
             patch.object(main.organizations, "describe_account", side_effect=lambda _client, account_id: _account(main, account_id)),
+            # Every click takes the lock; a MagicMock table would let any click win.
+            patch.object(main.click_lock, "dynamodb", FakeTable()),
         ):
             yield main
 
@@ -1339,10 +1343,15 @@ def _request(main_module, **overrides):  # noqa: ANN001, ANN202, ANN003
     return main_module.slack_helpers.RequestForAccess(**(fields | overrides))
 
 
+# The clicked request message as Slack has it, still pending; a click that holds the request reads it.
+PENDING_CARD = {"messages": [{"ts": "12345.6789", "blocks": [{"block_id": "buttons", "type": "actions", "elements": []}]}]}
+
+
 def _slack_client() -> MagicMock:
     client = MagicMock()
     client.chat_postMessage.return_value = {"ts": "123.456"}
     client.conversations_members.return_value = MagicMock(data={"members": []})
+    client.conversations_history.return_value = PENDING_CARD
     return client
 
 
@@ -1657,15 +1666,21 @@ APPROVER = SimpleNamespace(id="U_APPROVER", email="approver@example.com")
 REQUESTER = SimpleNamespace(id="U_REQ", email="req@example.com")
 
 
-def _click(main_module, body, client, execute=None, decision=None):  # noqa: ANN001, ANN202
+def _click(main_module, body, client, execute=None, decision=None, granting=True):  # noqa: ANN001, ANN202, PLR0913
+    """execute stands in for execute_decision, after the lock's start_granting unless granting is False."""
     decision = decision or main_module.access_control.ApproveRequestDecision(grant=True, permit=True, based_on_statements=frozenset())
+    run = execute or (lambda **_: _granted(main_module))
+
+    def _execute(**kwargs):  # noqa: ANN003, ANN202
+        if granting:
+            kwargs["start_granting"]()
+        return run(**kwargs)
+
     with (
         patch.object(main_module.slack_helpers, "get_user", side_effect=[APPROVER, REQUESTER]),
         patch.object(main_module.access_control, "get_requester_group_ids_if_needed", return_value=frozenset()) as mock_group_ids,
         patch.object(main_module.access_control, "make_decision_on_approve_request", return_value=decision) as mock_decide,
-        patch.object(
-            main_module.access_control, "execute_decision", side_effect=execute or (lambda **_: _granted(main_module))
-        ) as mock_execute,
+        patch.object(main_module.access_control, "execute_decision", side_effect=_execute) as mock_execute,
     ):
         result = main_module.handle_button_click.__wrapped__(body=body, client=client, context={})
     return result, mock_execute, mock_decide, mock_group_ids
@@ -1701,20 +1716,245 @@ def test_handle_button_click_shows_an_unconfirmed_grant_on_the_card(main_module)
     assert "could not confirm whether access was granted: ConflictException" in _thread_replies(client)[0]
 
 
-def test_handle_button_click_stops_when_another_click_already_decided_the_request(main_module):
-    """#212: a click whose Processing would land on the winner's final state stops before painting it."""
-    sh = main_module.slack_helpers
+@pytest.fixture
+def lock_table(main_module):
+    return main_module.click_lock.dynamodb
+
+
+def _race(main_module, client, first: str, second: str, during: str):  # noqa: ANN001, ANN202
+    """Runs a second click, as another Lambda container would, while the first holds the request:
+    "claimed" fires it from the first click's first card update, "granting" from its grant."""
+    seconds = []
+
+    def _second_click() -> None:
+        if not seconds:
+            seconds.append(_click(main_module, _button_click_body(main_module, action=second), client))
+
+    if during == "claimed":
+        client.chat_update.side_effect = lambda **_: _second_click()
+    result = _click(
+        main_module, _button_click_body(main_module, action=first), client, execute=lambda **_: _second_click() or _granted(main_module)
+    )
+    return result, seconds[0]
+
+
+@pytest.mark.parametrize("during", ["claimed", "granting"])
+def test_handle_button_click_approve_racing_approve_grants_once(main_module, lock_table, during):
+    """#212: across two containers only one Approve grants; the other is told it lost."""
     client = _slack_client()
-    card = sh.RequestCard.for_request(_request(main_module, account_name="aft"))
-    _, processing = sh.build_request_message(card, sh.RequestState.processing(sh.approved_by("U_OTHER")))
-    client.conversations_history.return_value = {"messages": [{"ts": "12345.6789", "blocks": processing}]}
+
+    (_, first_execute, *_), (_, second_execute, *_) = _race(main_module, client, "approve", "approve", during)
+
+    first_execute.assert_called_once()
+    second_execute.assert_not_called()
+    assert _thread_replies(client)[0] == main_module.slack_helpers.already_decided_reply("U_APPROVER")
+    assert client.chat_update.call_args.kwargs["text"].startswith(":white_check_mark: *Approved")
+    assert [i["phase"]["S"] for i in lock_table.items.values()] == ["done"]
+
+
+@pytest.mark.usefixtures("lock_table")
+def test_handle_button_click_discard_while_approve_grants_is_refused(main_module):
+    client = _slack_client()
+
+    _race(main_module, client, "approve", "discard", "granting")
+
+    assert client.chat_update.call_args.kwargs["text"].startswith(":white_check_mark: *Approved")
+    assert not any(t.startswith(":wastebasket:") for t in _texts(client.chat_update))
+    assert main_module.slack_helpers.already_decided_reply("U_APPROVER") in _thread_replies(client)
+
+
+@pytest.mark.usefixtures("lock_table")
+def test_handle_button_click_approve_while_discard_runs_is_refused(main_module):
+    client = _slack_client()
+
+    _, (_, approve_execute, *_) = _race(main_module, client, "discard", "approve", "claimed")
+
+    approve_execute.assert_not_called()
+    assert _texts(client.chat_update) == [client.chat_update.call_args.kwargs["text"]]
+    assert client.chat_update.call_args.kwargs["text"].startswith(":wastebasket: *Discarded")
+    assert _thread_replies(client) == [main_module.slack_helpers.already_decided_reply("U_APPROVER")]
+
+
+@pytest.mark.usefixtures("lock_table")
+def test_handle_button_click_approve_queued_after_a_discard_is_refused(main_module):
+    """An Approve clicked before the buttons went away, run after the Discard finished."""
+    client = _slack_client()
+    _click(main_module, _button_click_body(main_module, action="discard"), client)
+
+    _, mock_execute, *_ = _click(main_module, _button_click_body(main_module), client)
+
+    mock_execute.assert_not_called()
+    assert client.chat_update.call_count == 1  # Discarded only
+    assert _thread_replies(client) == [main_module.slack_helpers.already_decided_reply("U_APPROVER")]
+
+
+def test_handle_button_click_discard_that_fails_to_show_releases_the_request(main_module, lock_table):
+    """The buttons are still live, so the next click must get the request."""
+    client = _slack_client()
+    client.chat_update.side_effect = [RuntimeError("Slack is briefly unavailable"), None, None]
+    _click(main_module, _button_click_body(main_module, action="discard"), client)
+    assert lock_table.items == {}
+
+    _, mock_execute, *_ = _click(main_module, _button_click_body(main_module), client)
+
+    mock_execute.assert_called_once()
+
+
+def test_handle_button_click_failing_before_the_grant_releases_the_request(main_module, lock_table):
+    client = _slack_client()
+    with (
+        patch.object(main_module.slack_helpers, "update_request_message", side_effect=RuntimeError("boom")),
+        pytest.raises(RuntimeError),
+    ):
+        _click(main_module, _button_click_body(main_module), client)
+    assert lock_table.items == {}
+
+
+def test_handle_button_click_without_dynamodb_asks_to_retry_and_grants_nothing(main_module, lock_table):
+    client = _slack_client()
+    lock_table.put_error = botocore.exceptions.EndpointConnectionError(endpoint_url="https://dynamodb")
 
     result, mock_execute, *_ = _click(main_module, _button_click_body(main_module), client)
 
     assert result is None
     mock_execute.assert_not_called()
+    client.chat_update.assert_not_called()  # still Pending, buttons live
+    client.chat_postEphemeral.assert_called_once_with(channel="C123", user="U_APPROVER", text=main_module.lazy_runner.CLICK_FAILED)
+
+
+def _take_over_before_granting(lock_table) -> None:  # noqa: ANN001
+    """Another container takes the claim over between this click's claim and its grant."""
+
+    def _before_write(operation: str, key: str) -> None:
+        if operation == "UpdateItem":
+            lock_table.items[key]["owner"] = {"S": "another-click"}
+
+    lock_table.before_write = _before_write
+
+
+def test_handle_button_click_taken_over_before_the_grant_grants_nothing(main_module, lock_table):
+    """The click that took the request over owns its card, so this one reports nothing."""
+    client, grant = _slack_client(), MagicMock()
+    _take_over_before_granting(lock_table)
+
+    result, *_ = _click(main_module, _button_click_body(main_module), client, execute=grant)
+
+    assert result is None
+    grant.assert_not_called()
+    assert client.chat_update.call_args.kwargs["text"].startswith(":hourglass_flowing_sand: *Processing")
+    assert _thread_replies(client) == []
+    (item,) = lock_table.items.values()
+    assert (item["owner"]["S"], item["phase"]["S"]) == ("another-click", "claimed")
+
+
+def test_handle_button_click_failing_inside_execute_before_granting_releases_the_request(main_module, lock_table):
+    """Say the permission set cannot be resolved: the grant never started, so the claim goes back."""
+    client = _slack_client()
+
+    def _fail(**_kwargs):  # noqa: ANN202, ANN003
+        raise RuntimeError("permission set not found")
+
+    with pytest.raises(main_module.ShownOnRequest):
+        _click(main_module, _button_click_body(main_module), client, execute=_fail, granting=False)
+
+    assert client.chat_update.call_args.kwargs["text"].startswith(":x: *Failed")
+    assert lock_table.items == {}
+
+
+def test_handle_button_click_ends_done_after_a_failed_grant(main_module, lock_table):
+    client = _slack_client()
+
+    def _fail(**_kwargs):  # noqa: ANN202, ANN003
+        raise RuntimeError("boom")
+
+    with pytest.raises(main_module.ShownOnRequest):
+        _click(main_module, _button_click_body(main_module), client, execute=_fail)
+
+    assert [i["phase"]["S"] for i in lock_table.items.values()] == ["done"]
+
+
+def _card_shows(main_module, client, state) -> None:  # noqa: ANN001
+    """The request message as Slack now has it, which a click reads once it holds the request."""
+    sh = main_module.slack_helpers
+    _, blocks = sh.build_request_message(sh.RequestCard.for_request(_request(main_module, account_name="aft")), state)
+    client.conversations_history.return_value = {"messages": [{"ts": "12345.6789", "blocks": blocks}]}
+
+
+def test_handle_button_click_on_an_expired_request_grants_nothing(main_module, lock_table):
+    """Expiry takes no lock, and Lambda can hold a queued click for up to 4 minutes past it."""
+    client = _slack_client()
+    _card_shows(main_module, client, main_module.slack_helpers.RequestState.expired(main_module.timedelta(hours=1)))
+
+    _, mock_execute, *_ = _click(main_module, _button_click_body(main_module), client)
+
+    mock_execute.assert_not_called()
     client.chat_update.assert_not_called()
-    assert _thread_replies(client) == [sh.already_decided_reply("U_APPROVER")]
+    assert _thread_replies(client) == [main_module.slack_helpers.already_decided_reply("U_APPROVER")]
+    assert [i["phase"]["S"] for i in lock_table.items.values()] == ["done"]
+
+
+def test_handle_button_click_taking_over_a_discard_whose_done_writes_failed_grants_nothing(main_module, lock_table):
+    """The Discard showed Discarded but left its claim behind; a slow Approve takes it over once stale."""
+    client = _slack_client()
+
+    def _updates_fail(operation: str, _key: str) -> None:
+        if operation == "UpdateItem":
+            raise botocore.exceptions.EndpointConnectionError(endpoint_url="https://dynamodb")
+
+    lock_table.before_write = _updates_fail
+    _click(main_module, _button_click_body(main_module, action="discard"), client)
+    lock_table.before_write = None
+    (discard,) = lock_table.items.values()
+    assert discard["phase"]["S"] == "claimed"
+    discard["taken_at"] = {"N": str(int(discard["taken_at"]["N"]) - 10_000)}
+    _card_shows(main_module, client, main_module.slack_helpers.RequestState.discarded("U_APPROVER"))
+
+    _, mock_execute, *_ = _click(main_module, _button_click_body(main_module), client)
+
+    mock_execute.assert_not_called()
+    assert _thread_replies(client) == [main_module.slack_helpers.already_decided_reply("U_APPROVER")]
+    (approve,) = lock_table.items.values()
+    assert approve["owner"] != discard["owner"]  # taken over, then closed
+    assert approve["phase"]["S"] == "done"
+
+
+def test_handle_button_click_holds_the_request_until_its_failure_is_shown(main_module, lock_table):
+    """A second click arriving while the first paints Failed must not claim, grant and then have its
+    Approved painted over by that Failed."""
+    client = _slack_client()
+    seconds = []
+
+    def _update(**kwargs) -> None:  # noqa: ANN003
+        if kwargs["text"].startswith(":x:") and not seconds:
+            seconds.append(_click(main_module, _button_click_body(main_module), client))
+
+    def _fail(**_kwargs):  # noqa: ANN202, ANN003
+        raise RuntimeError("user not found")
+
+    client.chat_update.side_effect = _update
+    with pytest.raises(main_module.ShownOnRequest):
+        _click(main_module, _button_click_body(main_module), client, execute=_fail, granting=False)
+
+    ((_, second_execute, *_),) = seconds
+    second_execute.assert_not_called()
+    assert _thread_replies(client) == [
+        main_module.slack_helpers.already_decided_reply("U_APPROVER"),
+        "Granting access failed: user not found",
+    ]
+    assert lock_table.items == {}
+
+
+def test_handle_button_click_discard_without_dynamodb_asks_to_retry_and_discards_nothing(main_module, lock_table):
+    client = _slack_client()
+    lock_table.put_error = botocore.exceptions.EndpointConnectionError(endpoint_url="https://dynamodb")
+
+    with patch.object(main_module.s3, "log_operation_best_effort") as audit:
+        result, *_ = _click(main_module, _button_click_body(main_module, action="discard"), client)
+
+    assert result is None
+    client.chat_update.assert_not_called()  # still Pending, buttons live
+    audit.assert_not_called()
+    client.chat_postEphemeral.assert_called_once_with(channel="C123", user="U_APPROVER", text=main_module.lazy_runner.CLICK_FAILED)
 
 
 @pytest.mark.parametrize(

@@ -73,6 +73,7 @@ module "access_requester_slack_handler" {
       REQUESTER_TABLE_NAME                        = aws_dynamodb_table.requester.name
       REQUESTER_FUNCTION_NAME                     = var.requester_lambda_name
       REQUESTER_ALIAS_NAME                        = local.requester_alias_name
+      LAMBDA_TIMEOUT                              = var.lambda_timeout
       # "" when unset, not a real null -- Lambda environment variables can't
       # carry one. src/config.py's config_bucket_kms_key_arn field uses the
       # same empty-string sentinel already established for
@@ -183,6 +184,7 @@ data "aws_iam_policy_document" "slack_handler" {
     actions = [
       "dynamodb:PutItem",
       "dynamodb:DeleteItem",
+      "dynamodb:UpdateItem", # click_lock's phase changes
     ]
     resources = [aws_dynamodb_table.requester.arn]
   }
