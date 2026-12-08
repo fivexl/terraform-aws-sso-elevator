@@ -155,12 +155,30 @@ def claim(client: WebClient, channel_id: str, ts: str, clicker_slack_id: str) ->
         won = lock.claim()
     except Exception as e:
         logger.exception(f"Could not take the click lock: {e}", extra=lock.where | {"slack_user_id": clicker_slack_id})
-        try:
-            client.chat_postEphemeral(channel=channel_id, user=clicker_slack_id, text=lazy_runner.CLICK_FAILED)
-        except Exception as post_error:
-            logger.exception(f"Could not tell the clicker to try again: {post_error}", extra=lock.where)
+        _ask_to_retry(client, lock, clicker_slack_id)
         return None
     if not won:
         slack_helpers.post_thread_reply(client, channel_id, ts, slack_helpers.already_decided_reply(clicker_slack_id))
         return None
+    # The lock alone misses a card the revoker expired, which takes no lock, and a stale takeover after a
+    # Discard whose done write failed: a click queued behind either must not act on it.
+    try:
+        decided = slack_helpers.shows_decision(slack_helpers.get_message_from_timestamp(channel_id, ts, client))
+    except Exception as e:
+        logger.exception(f"Could not read the request message: {e}", extra=lock.where | {"slack_user_id": clicker_slack_id})
+        lock.release()
+        _ask_to_retry(client, lock, clicker_slack_id)
+        return None
+    if decided:
+        logger.info("The request was decided before this click", extra=lock.where)
+        lock.finish()
+        slack_helpers.post_thread_reply(client, channel_id, ts, slack_helpers.already_decided_reply(clicker_slack_id))
+        return None
     return lock
+
+
+def _ask_to_retry(client: WebClient, lock: Lock, clicker_slack_id: str) -> None:
+    try:
+        client.chat_postEphemeral(channel=lock.where["channel_id"], user=clicker_slack_id, text=lazy_runner.CLICK_FAILED)
+    except Exception as e:
+        logger.exception(f"Could not tell the clicker to try again: {e}", extra=lock.where)

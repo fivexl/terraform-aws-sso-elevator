@@ -836,20 +836,21 @@ def handle_button_click(body: dict, client: WebClient, context: BoltContext) -> 
         except Exception as e:  # noqa: BLE001
             grant_error = e
             logger.exception(f"execute_decision failed: {e}", extra={"decision": decision.dict()})
+        # Reported while the claim is held: a failure before the grant gives it back, and the next
+        # click must not get it until this Failed is shown, or Failed could land on its Approved.
+        slack_helpers.report_grant_outcome(
+            client,
+            channel_id=payload.channel_id,
+            ts=payload.thread_ts,
+            card=card,
+            decided_by=decided_by,
+            auto=False,
+            result=result,
+            error=grant_error,
+            dm_requester=dm_requester,
+        )
     finally:
         lock.end()
-
-    slack_helpers.report_grant_outcome(
-        client,
-        channel_id=payload.channel_id,
-        ts=payload.thread_ts,
-        card=card,
-        decided_by=decided_by,
-        auto=False,
-        result=result,
-        error=grant_error,
-        dm_requester=dm_requester,
-    )
     return None
 
 

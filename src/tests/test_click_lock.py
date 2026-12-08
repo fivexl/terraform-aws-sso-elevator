@@ -206,3 +206,11 @@ def test_claim_tells_the_clicker_to_retry_when_dynamodb_fails_and_logs_no_payloa
     client.chat_postEphemeral.assert_called_once_with(channel="C1", user="U_A", text=lock_module.lazy_runner.CLICK_FAILED)
     client.chat_postMessage.assert_not_called()
     assert set(log.call_args.kwargs["extra"]) == {"lock_key", "channel_id", "message_ts", "slack_user_id"}
+
+
+def test_claim_gives_the_request_back_when_the_card_cannot_be_read(lock_module):
+    client = MagicMock()
+    client.conversations_history.side_effect = RuntimeError("ratelimited")
+    assert lock_module.claim(client, "C1", "1.5", "U_A") is None
+    assert lock_module.dynamodb.items == {}
+    client.chat_postEphemeral.assert_called_once_with(channel="C1", user="U_A", text=lock_module.lazy_runner.CLICK_FAILED)

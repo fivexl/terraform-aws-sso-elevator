@@ -292,6 +292,17 @@ def _approved_blocks(sh) -> list[dict]:  # noqa: ANN001
     return sh.build_request_message(card, sh.RequestState.approved(sh.approved_by("U_APPROVER"), ENDS, auto=False))[1]
 
 
+@pytest.mark.parametrize(("blocks", "expected"), [("pending", False), ("approved", True), (None, False)])
+def test_shows_decision_reads_whether_the_request_still_shows_its_buttons(slack_helpers_module, blocks, expected):
+    sh = slack_helpers_module
+    cards = {
+        "pending": sh.build_request_message(sh.RequestCard.for_request(_account_request(sh)), sh.RequestState.pending())[1],
+        "approved": _approved_blocks(sh),
+    }
+    message = None if blocks is None else {"ts": "1.5", "blocks": cards[blocks]}
+    assert sh.shows_decision(message) is expected
+
+
 def test_mark_requests_extended_skips_the_newer_requests_own_message(slack_helpers_module):
     """#212: a late second click on one request replaces that request's own schedule;
     only the genuinely older request becomes Extended."""

@@ -523,3 +523,31 @@ def test_group_button_click_not_permitted_writes_no_audit_entry(group_module, sl
 
     assert any("can not approve" in (c.kwargs.get("text") or "") for c in slack_client.chat_postMessage.call_args_list)
     mock_log_operation.assert_not_called()
+
+
+def test_group_click_on_an_expired_request_grants_nothing(group_module, slack_client, lock_table):
+    sh = group_module.slack_helpers
+    request = _payload(group_module).request
+    _, blocks = sh.build_request_message(sh.RequestCard.for_request(request), sh.RequestState.expired(timedelta(hours=1)))
+    slack_client.conversations_history.return_value = {"messages": [{"ts": "1234567890.123456", "blocks": blocks}]}
+
+    _click(group_module, slack_client, _payload(group_module)).assert_not_called()
+
+    slack_client.chat_update.assert_not_called()
+    assert _thread_replies(slack_client) == [sh.already_decided_reply(APPROVER_1.id)]
+    assert [i["phase"]["S"] for i in lock_table.items.values()] == ["done"]
+
+
+def test_group_click_holds_the_request_until_its_failure_is_shown(group_module, slack_client, lock_table):
+    seconds = []
+
+    def _update(**kwargs) -> None:  # noqa: ANN003
+        if kwargs["text"].startswith(":x:") and not seconds:
+            seconds.append(_click(group_module, slack_client, _payload(group_module)))
+
+    slack_client.chat_update.side_effect = _update
+    _click(group_module, slack_client, _payload(group_module), execute=_user_not_found, granting=False)
+
+    seconds[0].assert_not_called()
+    assert _thread_replies(slack_client)[0] == group_module.slack_helpers.already_decided_reply(APPROVER_1.id)
+    assert lock_table.items == {}
