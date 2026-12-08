@@ -623,13 +623,13 @@ _MANAGEMENT_ACCOUNT = "999999999999"
 _HINT = "Use the group-access shortcut for the management account."
 
 
-def _delegated(main_module, accounts: frozenset[str] = frozenset({"*"})):  # noqa: ANN202
+def _delegated(main_module, accounts: frozenset[str] = frozenset({"*"}), management_account_id: str | None = _MANAGEMENT_ACCOUNT):  # noqa: ANN202
     """A delegated deployment whose management account is _MANAGEMENT_ACCOUNT; the catalog lists it unless cfg leaves it out."""
     catalog = [*_REAL_ACCOUNTS, SimpleNamespace(id=_MANAGEMENT_ACCOUNT, name="management")]
     listed = [a for a in catalog if "*" in accounts or a.id in accounts]
     cfg = main_module.cfg.model_copy(update={"accounts": accounts, "management_account_request_hint": _HINT})
     return patch.multiple(main_module, cfg=cfg), patch.object(
-        main_module.organizations, "get_accounts_from_config_with_cache", return_value=(listed, _MANAGEMENT_ACCOUNT)
+        main_module.organizations, "get_accounts_from_config_with_cache", return_value=(listed, management_account_id)
     )
 
 
@@ -647,6 +647,24 @@ def test_handle_cli_access_request_explains_the_management_account_of_a_delegate
     assert result["statusCode"] == 400  # noqa: PLR2004
     assert _HINT in result["body"]
     mock_process.assert_not_called()
+
+
+def test_handle_cli_access_request_does_not_check_the_management_account_when_it_is_unknown(main_module):
+    """No management account ID (not delegated, or ARNs unreadable) means no hint: the request goes on as before."""
+    event = _cli_request_event(
+        body={"account": _MANAGEMENT_ACCOUNT, "permission_set": "Foo", "reason": "x", "duration": "1"},
+        user_arn="arn:aws:sts::111111111111:assumed-role/AWSReservedSSO_Foo/req@example.com",
+    )
+    patch_cfg, patch_accounts = _delegated(main_module, management_account_id=None)
+    with (
+        patch_cfg,
+        patch_accounts,
+        patch.object(main_module.slack_helpers, "get_user_by_email", return_value=MagicMock(id="U_REQ", email="req@example.com")),
+        patch.object(main_module, "process_access_request") as mock_process,
+    ):
+        result = main_module.handle_cli_access_request(event)
+    assert _HINT not in result["body"]
+    mock_process.assert_called_once()
 
 
 def test_handle_cli_access_request_keeps_the_shared_rejection_for_other_accounts_of_a_delegated_deployment(main_module):

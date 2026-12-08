@@ -273,7 +273,7 @@ variable "logs_retention_in_days" {
 variable "management_account_request_hint" {
   description = <<EOT
 Shown in Slack and the CLI when someone requests the management account from an elevator deployed in a delegated
-administrator account, which cannot grant access there. See docs/deployment.md#sso-delegation.
+administrator account, which cannot grant access there. See https://github.com/fivexl/terraform-aws-sso-elevator/blob/main/docs/deployment.md#sso-delegation.
 EOT
   type        = string
   default     = "SSO Elevator runs in the delegated administrator account and cannot create assignments in the management account. Use the group-access shortcut to request a group with access to it (see the docs), or ask your administrators if none is configured."

@@ -19,7 +19,7 @@ That is the only prerequisite for running the module in the delegated administra
 
 **The delegated administrator cannot manage access to the management account.** Permission sets provisioned to the management account can only be managed from the management account; using one from the delegated account fails with "Access Denied". So an elevator deployed in the delegated account cannot grant account-level access to the management account.
 
-The elevator tells requesters so. It reads the management account ID from the account ARNs `ListAccounts` returns, so it needs no extra permission. The Slack form still lists the management account, but on Submit it stays open and shows `management_account_request_hint` under "Select account". The CLI rejects the request with the same text. The revoker's sweep skips the management account. Set `management_account_request_hint` to point requesters at your own process.
+The elevator explains this to requesters when they ask. It reads the management account ID from the account ARNs `ListAccounts` returns, so it needs no extra permission. The Slack form still lists the management account, but on Submit it stays open and shows `management_account_request_hint` under "Select account". The CLI rejects the request with the same text. The revoker's sweep skips the management account. Set `management_account_request_hint` to point requesters at your own process.
 
 To grant temporary access to the management account anyway:
 
