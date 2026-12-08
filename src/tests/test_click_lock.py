@@ -232,3 +232,15 @@ def test_claim_refuses_a_request_whose_buttons_are_gone(lock_module):
         channel="C1", thread_ts="1.5", text=lock_module.slack_helpers.already_decided_reply("U_A")
     )
     client.chat_postEphemeral.assert_not_called()
+
+
+def test_claim_gives_the_request_back_when_the_card_is_not_found(lock_module):
+    """Not finding the request is no proof it is still pending, so the click is not let through."""
+    client = MagicMock()
+    client.conversations_history.return_value = {"messages": [{"ts": "1.4", "blocks": []}]}
+    with patch.object(lock_module.logger, "warning") as warn:
+        assert lock_module.claim(client, "C1", "1.5", "U_A") is None
+    warn.assert_called_once()
+    assert lock_module.dynamodb.items == {}
+    client.chat_postEphemeral.assert_called_once_with(channel="C1", user="U_A", text=lock_module.lazy_runner.CLICK_FAILED)
+    client.chat_postMessage.assert_not_called()

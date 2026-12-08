@@ -292,9 +292,7 @@ def _approved_blocks(sh) -> list[dict]:  # noqa: ANN001
     return sh.build_request_message(card, sh.RequestState.approved(sh.approved_by("U_APPROVER"), ENDS, auto=False))[1]
 
 
-@pytest.mark.parametrize(
-    ("blocks", "expected"), [("pending", False), ("processing", True), ("approved", True), ("expired", True), (None, False)]
-)
+@pytest.mark.parametrize(("blocks", "expected"), [("pending", False), ("processing", True), ("approved", True), ("expired", True)])
 def test_shows_decision_reads_whether_the_request_still_shows_its_buttons(slack_helpers_module, blocks, expected):
     sh = slack_helpers_module
     card = sh.RequestCard.for_request(_account_request(sh))
@@ -304,8 +302,7 @@ def test_shows_decision_reads_whether_the_request_still_shows_its_buttons(slack_
         "approved": _approved_blocks(sh),
         "expired": sh.build_request_message(card, sh.RequestState.expired(timedelta(hours=1)))[1],
     }
-    message = None if blocks is None else {"ts": "1.5", "blocks": cards[blocks]}
-    assert sh.shows_decision(message) is expected
+    assert sh.shows_decision({"ts": "1.5", "blocks": cards[blocks]}) is expected
 
 
 def test_mark_requests_extended_skips_the_newer_requests_own_message(slack_helpers_module):

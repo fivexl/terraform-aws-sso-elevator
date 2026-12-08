@@ -575,9 +575,9 @@ def already_decided_reply(approver_slack_id: str) -> str:
     return f"<@{approver_slack_id}> this request was already decided, see its status above."
 
 
-def shows_decision(message: dict | None) -> bool:
-    """Whether a request message has lost its buttons: Processing or decided. A missing message counts as pending."""
-    return message is not None and not any(get_block_id(b) == "buttons" for b in message.get("blocks") or [])
+def shows_decision(message: dict) -> bool:
+    """Whether a request message has lost its buttons: Processing or decided."""
+    return not any(get_block_id(b) == "buttons" for b in message.get("blocks") or [])
 
 
 def discard_request(  # noqa: PLR0913

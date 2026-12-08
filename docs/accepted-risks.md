@@ -110,6 +110,18 @@ Known weaknesses we chose not to fix, and why. Report anything not listed here a
 - **Why accepted.** The failure is toward less access, never more.
 - **Mitigation.** The earlier request shows Ended in Slack. The user requests again.
 
+### A Click and Request Expiry Can Cross
+
+- **What.** Expiry takes no [click lock](architecture.md#click-lock). If the revoker shows a
+  request as Expired in the moment between a click's read of the request and its Processing
+  update, the click still grants. The other way round, a revoker that read the request while it
+  was Pending can show Expired over Approved, so live access looks expired.
+- **Why accepted.** The window is under a second. The click's read of the request already stops
+  a click that Lambda held for minutes. Making expiry take the lock would give the revoker access
+  to the requester's table.
+- **Mitigation.** The grant has its normal revoke schedule and audit record, so access still ends
+  on time and the audit log shows it.
+
 ## Closed
 
 ### Direct Lambda Invoke Could Forge a CLI Identity (Fixed in 5.0.0)

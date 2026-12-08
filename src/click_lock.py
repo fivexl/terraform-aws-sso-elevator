@@ -163,13 +163,18 @@ def claim(client: WebClient, channel_id: str, ts: str, clicker_slack_id: str) ->
     # The lock alone misses a card the revoker expired, which takes no lock, and a stale takeover after a
     # Discard whose done write failed: a click queued behind either must not act on it.
     try:
-        decided = slack_helpers.shows_decision(slack_helpers.get_message_from_timestamp(channel_id, ts, client))
+        message = slack_helpers.get_message_from_timestamp(channel_id, ts, client)
     except Exception as e:
         logger.exception(f"Could not read the request message: {e}", extra=lock.where | {"slack_user_id": clicker_slack_id})
+        message = None
+    else:
+        if message is None:
+            logger.warning("The request message was not found", extra=lock.where | {"slack_user_id": clicker_slack_id})
+    if message is None:
         lock.release()
         _ask_to_retry(client, lock, clicker_slack_id)
         return None
-    if decided:
+    if slack_helpers.shows_decision(message):
         logger.info("The request was decided before this click", extra=lock.where)
         lock.finish()
         slack_helpers.post_thread_reply(client, channel_id, ts, slack_helpers.already_decided_reply(clicker_slack_id))
