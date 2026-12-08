@@ -1631,9 +1631,10 @@ def test_process_access_request_can_wait_for_approval_without_approver_mentions(
     )
 
     with patch.object(sh, "cfg", sh.cfg.model_copy(update={"mention_approvers": False})):
-        (_, succeeded), _, _ = _process(main_module, client, decision, approvers=([], ["approver@example.com"]))
+        (_, succeeded), _, mock_discard = _process(main_module, client, decision, approvers=([], ["approver@example.com"]))
 
     assert succeeded is True
+    mock_discard.assert_called_once()
     posted = client.chat_postMessage.call_args_list[0].kwargs
     assert posted["text"].startswith(":closed_lock_with_key: *Pending")
     assert any(b["block_id"] == "buttons" for b in posted["blocks"])
