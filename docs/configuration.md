@@ -148,7 +148,7 @@ When a Slack email's domain differs from the one in IAM Identity Center, `second
 
 ## Approver Mentions
 
-By default, Elevator looks up eligible approvers in Slack and mentions them in the request thread. For teams with large approver groups, set `mention_approvers = false` to leave requests in the approval channel without notifying every approver. This also skips the per-approver Slack lookups when a request is submitted, so an approver email missing from Slack no longer fails the request: it stays pending until someone approves, discards or it expires.
+By default, Elevator looks up eligible approvers in Slack and mentions them in the request thread. For teams with large approver groups, set `mention_approvers = false` to leave requests in the approval channel without notifying every approver. Elevator still looks the approvers up: a request fails when none of them is in Slack, and the thread notes any that are missing.
 
 This applies to permission-set and group requests, including requests submitted through the CLI. Approvers can use the buttons in the channel as usual; Elevator still checks their authorization when they act. Requester DMs, reminders and request expiry keep working as configured.
 

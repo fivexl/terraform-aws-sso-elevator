@@ -1626,12 +1626,13 @@ def test_process_access_request_posts_pending_with_buttons_and_pings_approvers(m
 def test_process_access_request_can_wait_for_approval_without_approver_mentions(main_module):
     client = _slack_client()
     sh = main_module.slack_helpers
+    approver = main_module.entities.slack.User(id="U_APP", email="approver@example.com", real_name="A")
     decision = _decision(
         main_module, main_module.access_control.DecisionReason.RequiresApproval, approvers=frozenset(["approver@example.com"])
     )
 
     with patch.object(sh, "cfg", sh.cfg.model_copy(update={"mention_approvers": False})):
-        (_, succeeded), _, mock_discard = _process(main_module, client, decision, approvers=([], ["approver@example.com"]))
+        (_, succeeded), _, mock_discard = _process(main_module, client, decision, approvers=([approver], []))
 
     assert succeeded is True
     mock_discard.assert_called_once()

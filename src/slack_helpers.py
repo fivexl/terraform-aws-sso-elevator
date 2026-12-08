@@ -531,19 +531,22 @@ def intake_outcome(client: WebClient, decision: access_control.AccessRequestDeci
         case reasons.SelfApproval | reasons.ApprovalNotRequired:
             return IntakeOutcome(state=RequestState.processing(AUTO_APPROVAL_LABELS[decision.reason]))
         case reasons.RequiresApproval:
-            if not cfg.mention_approvers:
-                return IntakeOutcome(state=RequestState.pending(), dm="Your request is waiting for approval.")
             approvers, approver_emails_not_found = find_approvers_in_slack(client, decision.approvers)  # type: ignore # noqa: PGH003
             if not approvers:
                 text = "None of the approvers from configuration could be found in Slack. Check the module configuration."
                 return IntakeOutcome(state=RequestState.failed_with("No approvers found in Slack"), thread_reply=text, dm=text)
-            mentions = " ".join(f"<@{approver.id}>" for approver in approvers)
-            text = f"{mentions}: waiting for your approval"
+            note = None
             if approver_emails_not_found:
-                text += (
-                    f"\nNote: some approvers ({', '.join(approver_emails_not_found)}) could not be found in Slack. "
+                note = (
+                    f"Note: some approvers ({', '.join(approver_emails_not_found)}) could not be found in Slack. "
                     "Check the module configuration."
                 )
+            if not cfg.mention_approvers:
+                return IntakeOutcome(state=RequestState.pending(), thread_reply=note, dm="Your request is waiting for approval.")
+            mentions = " ".join(f"<@{approver.id}>" for approver in approvers)
+            text = f"{mentions}: waiting for your approval"
+            if note:
+                text += f"\n{note}"
             return IntakeOutcome(
                 state=RequestState.pending(), thread_reply=text, dm=f"Your request is waiting for approval from {mentions}."
             )

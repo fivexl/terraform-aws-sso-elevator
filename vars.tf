@@ -366,7 +366,7 @@ EOT
 }
 
 variable "mention_approvers" {
-  description = "Mention eligible approvers in the request thread. Set to false to post requests without looking up or mentioning approvers; approval authorization is unchanged."
+  description = "Mention eligible approvers in the request thread. Set to false to post requests without mentioning approvers; Elevator still checks that they exist in Slack, and approval authorization is unchanged."
   type        = bool
   default     = true
 }
