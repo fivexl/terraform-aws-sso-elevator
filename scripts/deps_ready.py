@@ -13,12 +13,11 @@ import re
 import subprocess
 import sys
 import tempfile
+import tomllib
 import urllib.request
 from collections import defaultdict
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-
-import tomllib
 
 ROOT = Path(__file__).resolve().parent.parent
 SEVERITIES = ["low", "medium", "high", "critical"]
@@ -48,7 +47,7 @@ def normalize(kind: str, name: str) -> str:
 
 def ts(value: str) -> datetime:
     parsed = datetime.fromisoformat(value)
-    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
 
 
 def day(moment: datetime) -> str:
@@ -652,7 +651,7 @@ def main() -> int:
         "--base", help="git ref to compare against (default: latest SemVer tag)"
     )
     args = parser.parse_args()
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     if args.command == "verify":
         return verify(args.base or latest_tag(), now)
     return report(now)

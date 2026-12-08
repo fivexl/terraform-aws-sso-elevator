@@ -83,7 +83,7 @@ jobs:
             exit 1
           fi
 
-      - uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+      - uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
         id: app-token
         with:
           app-id: ${{ secrets.APP_ID }}
@@ -96,11 +96,11 @@ jobs:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: gh api repos/fivexl/homebrew-tap --jq .full_name
 
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version-file: cmd/elevator/go.mod
 
-      - uses: anchore/sbom-action/download-syft@e22c389904149dbc22b58101806040fa8d37a610 # v0
+      - uses: anchore/sbom-action/download-syft@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
         with:
           syft-version: "v1.52.0"
 
@@ -110,7 +110,7 @@ jobs:
       # Exercise the real signing and Apple notarization path, but stop before
       # creating a GitHub release or updating Homebrew. This catches pending
       # Apple agreements as well as bad certificates and API credentials.
-      - uses: goreleaser/goreleaser-action@f06c13b6b1a9625abc9e6e439d9c05a8f2190e94 # v7.2.3
+      - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
           version: "v2.18.2"
           args: release --clean --skip=publish,announce --release-notes ${{ runner.temp }}/preflight-release-notes.md --config cmd/elevator/.goreleaser.yaml
@@ -176,7 +176,7 @@ jobs:
       tap-branch: ${{ steps.tap-before.outputs.branch }}
       tap-sha-before: ${{ steps.tap-before.outputs.sha }}
     steps:
-      - uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+      - uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
         id: app-token
         with:
           app-id: ${{ secrets.APP_ID }}
@@ -201,15 +201,15 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version-file: cmd/elevator/go.mod
 
-      - uses: anchore/sbom-action/download-syft@e22c389904149dbc22b58101806040fa8d37a610 # v0
+      - uses: anchore/sbom-action/download-syft@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
         with:
           syft-version: "v1.52.0"
 
-      - uses: goreleaser/goreleaser-action@f06c13b6b1a9625abc9e6e439d9c05a8f2190e94 # v7.2.3
+      - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
           version: "v2.18.2"
           args: release --clean --config cmd/elevator/.goreleaser.yaml
@@ -276,7 +276,7 @@ jobs:
       actions: write
       contents: write
     steps:
-      - uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+      - uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
         if: needs.smoke.result != 'success' || needs.homebrew-smoke.result != 'success'
         id: app-token
         with:

@@ -5,7 +5,7 @@ repos:
     -   id: codespell
         args: [-C, "3"]
         types_or: [python, rst, markdown, cython, c, terraform]
-        additional_dependencies: [tomli==2.4.1]
+        additional_dependencies: [tomli==2.5.0]
 # Python
 -   repo: local
     hooks:
@@ -35,14 +35,14 @@ repos:
         files: ^layer/(pyproject\.toml|uv\.lock)$
         pass_filenames: false
 -   repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.16.8
+    rev: v0.17.1
     hooks:
     -   id: ruff
         args: [--fix, --exit-non-zero-on-fix]
     -   id: ruff-format
 # Terraform
 - repo: https://github.com/antonbabenko/pre-commit-terraform
-  rev: v1.109.1
+  rev: v1.109.2
   hooks:
     - id: terraform_fmt
       exclude: ^(tests|src/tests)/
