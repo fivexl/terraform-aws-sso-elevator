@@ -10,9 +10,13 @@ The columns below follow `AuditEntry` in `src/s3.py`. Fields that do not apply t
 
 `operation_type`:
 
-- `grant`, `revoke`: access given or taken away. `audit_entry_type` says whether it was an account assignment (`account`) or a group membership (`group`).
+- `grant`, `revoke`: access given or taken away. `audit_entry_type` says whether it was an account assignment (`account`) or a group membership (`group`). A `revoke` whose `error_message` is `assignment not found at revoke time` removed nothing. The access was already gone: the grant failed, an earlier revoke of the same access ended it, or an earlier attempt of the same revoke deleted it before failing. That attempt logged its deletion `request_id` in the revoker's CloudWatch logs.
 - `declined`: the request ended without access. `decision_reason` holds a policy reason (such as `NoApprovers`, `NoStatements`, `RequesterNotAllowed` or `NoApproversFoundInSlack`), or `Discarded`, or `Expired`.
-- `incomplete`: an approved request failed. `error_message` holds the error, prefixed with the failed step when access was already granted; match it to its `grant` entry by `request_id` or `group_membership_id`. An `incomplete` entry whose `error_message` starts with `granted but grant audit write failed:` has no `grant` entry. The access was granted, and unless the message also names a failed revoke scheduling, it was scheduled for revocation as usual.
+- `incomplete`: an approved request did not end in a confirmed grant. The revocation is scheduled before the grant, so whatever access exists still ends on time. `error_message` says which case it is:
+  - `provisioning still in progress at deadline`: IAM Identity Center was still creating the assignment when Elevator stopped waiting. The access usually arrives within minutes, with no `grant` entry.
+  - `grant outcome unknown: ...`: the create call timed out, failed with a 5xx or a conflict, or its status could not be read. The access may or may not exist.
+  - `granted but grant audit write failed: ...`: the access was granted and has no `grant` entry.
+  - anything else: the grant failed and nothing was granted.
 - `sync_add`, `sync_remove`, `manual_detected`: [attribute sync](attribute-sync.md) changes. `sync_operation` is `attribute_sync`, and `matched_attributes` and `sso_user_email` are filled.
 
 Other fields worth knowing:

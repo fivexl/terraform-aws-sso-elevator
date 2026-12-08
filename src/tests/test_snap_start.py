@@ -52,7 +52,8 @@ def snap_start(monkeypatch):
         mock_default_session.return_value.client.return_value = aws_client
         import main
 
-        yield SimpleNamespace(main=main, ssm=aws_client, load_s3=load_s3, auth_test=auth_test, hooks=hooks)
+        # Every boto3 client is aws_client: ssm for the secrets, aws for any other service.
+        yield SimpleNamespace(main=main, ssm=aws_client, aws=aws_client, load_s3=load_s3, auth_test=auth_test, hooks=hooks)
 
 
 def _arm(env: SimpleNamespace) -> None:
@@ -196,3 +197,17 @@ def test_request_without_timestamp_header_is_rejected(snap_start):
 def test_ssl_check_needs_no_signature(snap_start):
     request = BoltRequest(body=urlencode({"ssl_check": "1", "token": "x"}), headers={"content-type": ["application/x-www-form-urlencoded"]})
     assert snap_start.main.app.dispatch(request).status == 200
+
+
+def test_restore_hook_warms_the_ack_path_connections_best_effort(snap_start):
+    main = snap_start.main
+    _restore(snap_start)
+    snap_start.aws.delete_item.assert_called_once_with(TableName=main.cfg.requester_table_name, Key={"pk": {"S": "warmup"}})
+    snap_start.aws.invoke.assert_called_once_with(
+        FunctionName=f"{main.cfg.requester_function_name}:{main.cfg.requester_alias_name}", InvocationType="DryRun"
+    )
+
+    snap_start.aws.delete_item.side_effect = RuntimeError("ConnectTimeoutError")
+    snap_start.aws.invoke.side_effect = RuntimeError("ConnectTimeoutError")
+    snap_start.hooks[0]()  # a failed warm-up doesn't fail the restore
+    assert main.slack_auth.signing_secret == "secret-restored"

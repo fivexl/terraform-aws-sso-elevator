@@ -1,10 +1,8 @@
 from __future__ import annotations
 
-import datetime
-from datetime import timezone
 import time
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Callable, Dict, Generator, Optional, TypeVar
+from typing import TYPE_CHECKING, Any, Callable, Dict, Generator, Optional, TypeAlias, TypeVar
 
 import botocore.exceptions
 
@@ -16,7 +14,6 @@ import organizations
 
 if TYPE_CHECKING:
     from mypy_boto3_identitystore import IdentityStoreClient
-    from mypy_boto3_identitystore import type_defs as idc_type_defs
     from mypy_boto3_organizations import OrganizationsClient
     from mypy_boto3_s3 import S3Client
     from mypy_boto3_sso_admin import SSOAdminClient, type_defs
@@ -91,8 +88,52 @@ class GroupAssignment:
     group_name: str
     group_id: str
     user_principal_id: str
-    membership_id: str
     identity_store_id: str
+
+
+Access: TypeAlias = "UserAccountAssignment | GroupAssignment | AccountAssignment"
+
+
+def access_key(a: Access) -> tuple:
+    """Equal for the same access: group + user, or account + permission set + user."""
+    if isinstance(a, GroupAssignment):
+        return ("group", a.group_id, a.user_principal_id)
+    user = a.principal_id if isinstance(a, AccountAssignment) else a.user_principal_id
+    return ("account", a.account_id, a.permission_set_arn, user)
+
+
+# A monotonic time; lambda_handler sets it per invocation. Until then nothing waits, so a path
+# that never set it reports "still in progress" instead of hanging until the Lambda timeout.
+_deadline = 0.0
+DEADLINE_MARGIN_SECONDS = 60
+
+
+def start_deadline(context: Any, budget_seconds: float | None = None) -> None:  # noqa: ANN401
+    """Waits for Identity Center end DEADLINE_MARGIN_SECONDS before the Lambda timeout, or budget_seconds
+    from now if that is sooner. Without a context (tests, scripts) nothing waits."""
+    global _deadline  # noqa: PLW0603
+    remaining = float(context.get_remaining_time_in_millis()) / 1000 if context else DEADLINE_MARGIN_SECONDS
+    seconds = remaining - DEADLINE_MARGIN_SECONDS
+    if budget_seconds is not None:
+        seconds = min(seconds, budget_seconds)
+    _deadline = time.monotonic() + seconds
+
+
+def seconds_left() -> float:
+    return max(_deadline - time.monotonic(), 0.0)
+
+
+class GrantRejected(Exception):
+    """Identity Center refused the grant, so nothing was granted."""
+
+
+def is_refusal(error: Exception) -> bool:
+    """True when a create call's error proves the request was refused: a 4xx other than ConflictException.
+    A timeout, a 5xx or a conflict leaves the outcome unknown, since the create may have gone through."""
+    if not isinstance(error, botocore.exceptions.ClientError):
+        return False
+    status = error.response.get("ResponseMetadata", {}).get("HTTPStatusCode", 0)
+    return error.response.get("Error", {}).get("Code") != "ConflictException" and 400 <= status < 500  # noqa: PLR2004
 
 
 def create_account_assignment(client: SSOAdminClient, assignment: UserAccountAssignment) -> AccountAssignmentStatus:
@@ -125,86 +166,78 @@ def describe_account_assignment_deletion_status(
     return AccountAssignmentStatus.from_type_def(response["AccountAssignmentDeletionStatus"])
 
 
-def retry_while(
-    fn: Callable[[], T],
-    condition: Callable[[T], bool],
-    retry_period_seconds: int = 1,
-    timeout_seconds: int = 20,
-) -> T:
-    # If timeout_seconds -1, then retry forever.
-    start = datetime.datetime.now(timezone.utc)
-
-    def is_timeout(timeout_seconds: int) -> bool:
-        if timeout_seconds == -1:
-            return False
-        return datetime.datetime.now(timezone.utc) - start >= datetime.timedelta(seconds=timeout_seconds)
-
-    while True:
-        response = fn()
-        if is_timeout(timeout_seconds):
-            return response
-
-        if condition(response):
-            time.sleep(retry_period_seconds)
-            continue
-        else:
-            return response
+def poll_until_deadline(fn: Callable[[], T], condition: Callable[[T], bool], first: T, *, retry_period_seconds: float = 1) -> T:
+    """Calls fn while condition holds and seconds_left() remains, never starting a call after the deadline.
+    Returns the last result, which still meets condition when time ran out."""
+    result = first
+    while condition(result) and seconds_left() > 0:
+        result = fn()
+        if condition(result):
+            time.sleep(min(retry_period_seconds, seconds_left()))
+    return result
 
 
-def create_account_assignment_and_wait_for_result(client: SSOAdminClient, assignment: UserAccountAssignment) -> AccountAssignmentStatus:
-    response = create_account_assignment(client, assignment)
-    if AccountAssignmentStatus.is_ready(response):
-        return response
-    else:
-
-        def fn() -> AccountAssignmentStatus:
-            return describe_account_assignment_creation_status(client, assignment, response.request_id)
-
-        result = retry_while(fn, condition=AccountAssignmentStatus.is_in_progress, timeout_seconds=-1)
+def grant_account_assignment(
+    create_client: SSOAdminClient, client: SSOAdminClient, assignment: UserAccountAssignment
+) -> AccountAssignmentStatus:
+    """Creates the assignment and waits until seconds_left() runs out. Returns SUCCEEDED or, at the deadline,
+    IN_PROGRESS. Raises GrantRejected for a refusal or FAILED; any other error leaves the outcome unknown."""
+    try:
+        result = create_account_assignment(create_client, assignment)
+    except botocore.exceptions.ClientError as e:
+        if is_refusal(e):
+            raise GrantRejected(str(e)) from e
+        raise
+    request_id = result.request_id
+    result = poll_until_deadline(
+        lambda: describe_account_assignment_creation_status(client, assignment, request_id), AccountAssignmentStatus.is_in_progress, result
+    )
     if AccountAssignmentStatus.is_failed(result):
-        e = errors.AccountAssignmentError("Failed to create account assignment.")
-        # logger.error, not logger.exception (#194 AGENTS.md convention pass,
-        # missed in the first pass): logger.exception relies on sys.exc_info()
-        # to attach the *currently being handled* exception's traceback, but
-        # e is freshly constructed here, not caught from an active except
-        # block -- there is no real traceback to attach at this point, so
-        # logger.exception here logged an empty/misleading "NoneType: None"
-        # traceback instead of a genuine one. This raise propagates
-        # uncaught up through execute_decision to main.py's/group.py's own
-        # except Exception handlers, which DO run inside a real except
-        # block and correctly get a real traceback when they log this same
-        # exception via logger.exception there -- this call's job is only
-        # to record the structured status detail (extra={"status": result})
-        # that would otherwise be lost, not to be the traceback-bearing log.
-        logger.error(f"Failed to create account assignment: {e}", extra={"status": result})
-        raise e
-
-    logger.info("Account assignment creation finished successfully.")
+        # logger.error: the failure is a status, not an exception with a traceback to attach.
+        logger.error("Account assignment creation failed", extra={"status": result})
+        raise GrantRejected(f"Identity Center failed to create the account assignment: {result.failure_reason}")
+    logger.info("Account assignment creation finished", extra={"status": result.status})
     return result
 
 
 def delete_account_assignment_and_wait_for_result(client: SSOAdminClient, assignment: UserAccountAssignment) -> AccountAssignmentStatus:
-    response = delete_account_assignment(client, assignment)
-    if AccountAssignmentStatus.is_ready(response):
-        return response
-    else:
-
-        def fn() -> AccountAssignmentStatus:
-            return describe_account_assignment_deletion_status(client, assignment, response.request_id)
-
-        result = retry_while(fn, condition=AccountAssignmentStatus.is_in_progress, timeout_seconds=-1)
-
-    if AccountAssignmentStatus.is_failed(result):
-        e = errors.AccountAssignmentError("Failed to delete account assignment.")
-        # logger.error, not logger.exception -- see the identical comment in
-        # create_account_assignment_and_wait_for_result above (#194 AGENTS.md
-        # convention pass, missed in the first pass): e is freshly
-        # constructed here, not caught from an active except block, so
-        # logger.exception had no real traceback to attach.
+    """Raises unless the deletion finished by seconds_left(), so the revoker's async retries run it again."""
+    result = delete_account_assignment(client, assignment)
+    # Logged before any wait can raise: a retry that finds the access gone can be traced to this deletion.
+    logger.info("Account assignment deletion requested", extra={"request_id": result.request_id})
+    request_id = result.request_id
+    result = poll_until_deadline(
+        lambda: describe_account_assignment_deletion_status(client, assignment, request_id), AccountAssignmentStatus.is_in_progress, result
+    )
+    if not AccountAssignmentStatus.is_ready(result):
+        e = errors.AccountAssignmentError(f"Account assignment deletion did not finish: {result.status} {result.failure_reason or ''}")
+        # logger.error: e is built here, with no active exception to attach a traceback from.
         logger.error(f"Failed to delete account assignment: {e}", extra={"status": result})
         raise e
     logger.info("Account assignment deletion finished successfully.")
     return result
+
+
+def account_assignment_exists(client: SSOAdminClient, assignment: UserAccountAssignment) -> bool:
+    found = list_user_account_assignments(client, assignment.instance_arn, [assignment.account_id], [assignment.permission_set_arn])
+    return any(access_key(a) == access_key(assignment) for a in found)
+
+
+def account_assignment_creation_in_flight(client: SSOAdminClient, assignment: UserAccountAssignment) -> bool:
+    """Whether Identity Center is still creating this assignment, e.g. for a grant that hit its deadline.
+    Reads fields with .get(): an operation missing one cannot be this assignment's."""
+    wanted = ("IN_PROGRESS", assignment.account_id, assignment.permission_set_arn, assignment.user_principal_id)
+    paginator = client.get_paginator("list_account_assignment_creation_status")
+    for page in paginator.paginate(InstanceArn=assignment.instance_arn, Filter={"Status": "IN_PROGRESS"}):
+        for operation in page.get("AccountAssignmentsCreationStatus", []):
+            if not (request_id := operation.get("RequestId")):
+                continue
+            status = client.describe_account_assignment_creation_status(
+                InstanceArn=assignment.instance_arn, AccountAssignmentCreationRequestId=request_id
+            ).get("AccountAssignmentCreationStatus", {})
+            if (status.get("Status"), status.get("TargetId"), status.get("PermissionSetArn"), status.get("PrincipalId")) == wanted:
+                return True
+    return False
 
 
 @dataclass
@@ -303,16 +336,6 @@ def is_transient_aws_error(error: Exception) -> bool:
         status = error.response.get("ResponseMetadata", {}).get("HTTPStatusCode", 0)
         return status >= 500  # noqa: PLR2004
     return isinstance(error, botocore.exceptions.BotoCoreError)
-
-
-def is_grant_conflict(error: Exception) -> bool:
-    """True when another grant for the same assignment or membership is already running (#212):
-    a racing second Approve gets ConflictException from the create call itself."""
-    return (
-        isinstance(error, botocore.exceptions.ClientError)
-        and error.response.get("Error", {}).get("Code") == "ConflictException"
-        and error.operation_name in {"CreateAccountAssignment", "CreateGroupMembership"}
-    )
 
 
 def parse_permission_set(td: type_defs.DescribePermissionSetResponseTypeDef) -> entities.aws.PermissionSet:
@@ -703,20 +726,41 @@ def get_groups_from_config(
         raise
 
 
-def add_user_to_a_group(
-    sso_group_id: str, sso_user_id: str, identity_store_id: str, identity_store_client: IdentityStoreClient
-) -> idc_type_defs.CreateGroupMembershipResponseTypeDef:
-    response = identity_store_client.create_group_membership(
-        GroupId=sso_group_id, MemberId={"UserId": sso_user_id}, IdentityStoreId=identity_store_id
-    )
-    logger.info(
-        "User added to the group",
-        extra={
-            "group_id": sso_group_id,
-            "user_id": sso_user_id,
-        },
-    )
-    return response
+def get_group_membership_id(client: IdentityStoreClient, identity_store_id: str, group_id: str, user_id: str) -> str | None:
+    try:
+        response = client.get_group_membership_id(IdentityStoreId=identity_store_id, GroupId=group_id, MemberId={"UserId": user_id})
+    except botocore.exceptions.ClientError as e:
+        if e.response.get("Error", {}).get("Code") == "ResourceNotFoundException":
+            return None
+        raise
+    return response["MembershipId"]
+
+
+def grant_group_membership(create_client: IdentityStoreClient, client: IdentityStoreClient, assignment: GroupAssignment) -> str:
+    """Same contract as grant_account_assignment, but a membership is live once created. A user already
+    in the group, found by the pre-check or by the create call's uniqueness conflict, counts as granted.
+    Returns the membership id, or "NA" when a concurrent create added it."""
+    try:
+        membership_id = get_group_membership_id(client, assignment.identity_store_id, assignment.group_id, assignment.user_principal_id)
+    except Exception as e:
+        raise GrantRejected(f"Could not check group membership before adding the user: {e}") from e
+    if membership_id:
+        logger.info("User is already in the group", extra={"assignment": assignment, "membership_id": membership_id})
+        return membership_id
+    try:
+        response = create_client.create_group_membership(
+            IdentityStoreId=assignment.identity_store_id, GroupId=assignment.group_id, MemberId={"UserId": assignment.user_principal_id}
+        )
+    except botocore.exceptions.ClientError as e:
+        conflict = e.response.get("Error", {}).get("Code") == "ConflictException"
+        if conflict and e.response.get("Reason") == "UNIQUENESS_CONSTRAINT_VIOLATION":
+            logger.info("User was added to the group concurrently", extra={"assignment": assignment})
+            return "NA"
+        if is_refusal(e):
+            raise GrantRejected(str(e)) from e
+        raise
+    logger.info("User added to the group", extra={"assignment": assignment})
+    return response["MembershipId"]
 
 
 def remove_user_from_group(identity_store_id: str, membership_id: str, identity_store_client: IdentityStoreClient) -> Dict[str, Any]:
@@ -739,7 +783,6 @@ def list_group_memberships(
                 user_principal_id=membership["MemberId"]["UserId"],  # type: ignore # noqa: PGH003
                 group_id=membership["GroupId"],  # type: ignore # noqa: PGH003
                 identity_store_id=membership["IdentityStoreId"],  # type: ignore # noqa: PGH003
-                membership_id=membership["MembershipId"],  # type: ignore # noqa: PGH003
             )
             for membership in memberships
         )
@@ -757,15 +800,6 @@ def list_groups_for_user(identity_store_id: str, sso_user_id: str, identity_stor
                 group_ids.add(group_id)
     logger.debug("Groups for user", extra={"sso_user_id": sso_user_id, "group_ids": group_ids})
     return frozenset(group_ids)
-
-
-def is_user_in_group(identity_store_id: str, group_id: str, sso_user_id: str, identity_store_client: IdentityStoreClient) -> str | None:
-    group_memberships = list_group_memberships(identity_store_id, group_id, identity_store_client)
-    for member in group_memberships:
-        if member.user_principal_id == sso_user_id:  # type: ignore # noqa: PGH003
-            logger.info("User is in the group", extra={"group": member})
-            return member.membership_id
-    return None
 
 
 def describe_group(identity_store_id: str, group_id: str, identity_store_client: IdentityStoreClient) -> entities.aws.SSOGroup:
@@ -790,7 +824,6 @@ def get_group_assignments(identity_store_id: str, identity_store_client: Identit
                 group_name=group.name,
                 group_id=group.id,
                 user_principal_id=membership.user_principal_id,
-                membership_id=membership.membership_id,
                 identity_store_id=membership.identity_store_id,
             )
             for membership in group_memberships

@@ -22,7 +22,6 @@ def pytest_sessionstart(session):  # noqa: ANN201, ARG001, ANN001
         "sso_instance_arn": "x",
         "cli_expected_api_id": "test-api-id",
         "log_level": "DEBUG",
-        "slack_app_log_level": "INFO",
         "s3_bucket_for_audit_entry_name": "x",
         "s3_bucket_prefix_for_partitions": "x",
         "sso_elevator_scheduled_revocation_rule_name": "x",
@@ -60,6 +59,16 @@ def pytest_sessionstart(session):  # noqa: ANN201, ARG001, ANN001
     os.environ |= mock_env
 
     boto3.setup_default_session(region_name="us-east-1")
+
+
+@pytest.fixture(autouse=True)
+def _reset_deadline():  # noqa: ANN202
+    """sso._deadline is module state that start_deadline sets; without a reset one test's budget leaks into the next."""
+    import sso
+
+    sso._deadline = 0.0  # noqa: SLF001
+    yield
+    sso._deadline = 0.0  # noqa: SLF001
 
 
 @pytest.fixture

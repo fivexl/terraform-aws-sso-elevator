@@ -36,15 +36,17 @@ logger = config.get_logger(service="revoker")
 
 cfg = config.get_config()
 org_client = boto3.client("organizations")  # type: ignore  # noqa: PGH003
-sso_client = boto3.client("sso-admin")  # type: ignore # noqa: PGH003
-identitystore_client = boto3.client("identitystore")  # type: ignore # noqa: PGH003
-scheduler_client = boto3.client("scheduler")  # type: ignore # noqa: PGH003
+sso_client = boto3.client("sso-admin", config=config.IDENTITY_CENTER_BOTO_CONFIG)  # type: ignore # noqa: PGH003
+identitystore_client = boto3.client("identitystore", config=config.IDENTITY_CENTER_BOTO_CONFIG)  # type: ignore # noqa: PGH003
+scheduler_client = boto3.client("scheduler", config=config.SCHEDULER_BOTO_CONFIG)  # type: ignore # noqa: PGH003
+schedule_create_client = boto3.client("scheduler", config=config.SCHEDULER_CREATE_BOTO_CONFIG)  # type: ignore # noqa: PGH003
 events_client = boto3.client("events")  # type: ignore # noqa: PGH003
 ssm_client = boto3.client("ssm")  # type: ignore # noqa: PGH003
 lambda_client = boto3.client("lambda")  # type: ignore # noqa: PGH003
 
 
-def lambda_handler(event: dict, __) -> SlackResponse | None:  # type: ignore # noqa: ANN001, PGH003
+def lambda_handler(event: dict, context) -> SlackResponse | None:  # type: ignore # noqa: ANN001, PGH003
+    sso.start_deadline(context)
     try:
         parsed_event = Event.model_validate(event).root
     except ValidationError as e:
@@ -64,6 +66,7 @@ def lambda_handler(event: dict, __) -> SlackResponse | None:  # type: ignore # n
                 sso_client=sso_client,
                 cfg=cfg,
                 scheduler_client=scheduler_client,
+                schedule_create_client=schedule_create_client,
                 org_client=org_client,
                 slack_client=slack_client,
             )
@@ -142,7 +145,7 @@ class SweepAudit:
     """Audit writes for one reconciliation sweep. After the first failed or slow S3 write the rest skip S3
     and go to the log only, so a slow S3 cannot use up the run's time before every removal is done."""
 
-    # A write that succeeds but takes this long still trips the breaker: a run has only ~30 s.
+    # A write that succeeds but takes this long still trips the breaker: every removal must fit in lambda_timeout.
     SLOW_WRITE_SECONDS = 1
 
     def __init__(self) -> None:  # noqa: ANN101
@@ -304,21 +307,62 @@ def report_scheduled_revocation(  # noqa: PLR0913
         logger.exception(f"Failed to post a revocation notice, the revocation itself succeeded: {e}")
 
 
+NOT_FOUND_AT_REVOKE = "assignment not found at revoke time"
+PROVISIONING_RECHECK = timedelta(minutes=5)
+
+
+def report_nothing_to_revoke(
+    slack_client: slack_sdk.WebClient, revoke_event: RevokeEvent | GroupRevokeEvent, subject: str, ended: str
+) -> None:
+    """A failed or replaced grant keeps the state its request shows; only one showing live access flips to Ended."""
+    if not (revoke_event.channel_id and revoke_event.message_ts):
+        return
+    try:
+        message = slack_helpers.get_message_from_timestamp(revoke_event.channel_id, revoke_event.message_ts, slack_client)
+        if message is not None and slack_helpers.card_shows_access(message):
+            slack_helpers.end_request_message(
+                slack_client,
+                revoke_event.channel_id,
+                revoke_event.message_ts,
+                subject,
+                revoke_event.requester.id,
+                revoke_event.approver.id,
+                f"Access ended: {ended} (it was already gone at revoke time)",
+            )
+        elif message is not None:
+            reply = "Nothing to revoke: the access was not found at revoke time."
+            slack_helpers.post_thread_reply(slack_client, revoke_event.channel_id, revoke_event.message_ts, reply)
+    except Exception as e:
+        logger.exception(f"Failed to show a revoke that found nothing on its request message: {e}")
+
+
 def handle_scheduled_account_assignment_deletion(  # noqa: PLR0913
     revoke_event: RevokeEvent,
     sso_client: SSOAdminClient,
     cfg: config.Config,
     scheduler_client: EventBridgeSchedulerClient,
+    schedule_create_client: EventBridgeSchedulerClient,
     org_client: OrganizationsClient,
     slack_client: slack_sdk.WebClient,
 ) -> None:
     logger.info("Handling scheduled account assignment deletion", extra={"revoke_event": revoke_event})
 
     user_account_assignment = revoke_event.user_account_assignment
-    assignment_status = sso.delete_account_assignment_and_wait_for_result(
-        sso_client,
-        user_account_assignment,
-    )
+    request_id = "NA"
+    found = sso.account_assignment_exists(sso_client, user_account_assignment)
+    if not found:
+        if sso.account_assignment_creation_in_flight(sso_client, user_account_assignment):
+            # Provisioning can outlast the async retries; checking again later has no retry cap.
+            again = schedule.reschedule_revoke(schedule_create_client, revoke_event, PROVISIONING_RECHECK)
+            logger.info(
+                "The account assignment is still being created; the revoke is rescheduled",
+                extra={"schedule_name": again.schedule_name, "after": PROVISIONING_RECHECK},
+            )
+            return
+        # A creation that finished between the two checks is no longer in flight, but exists now.
+        found = sso.account_assignment_exists(sso_client, user_account_assignment)
+    if found:
+        request_id = sso.delete_account_assignment_and_wait_for_result(sso_client, user_account_assignment).request_id
     permission_set = sso.describe_permission_set(
         sso_client,
         sso_instance_arn=user_account_assignment.instance_arn,
@@ -333,7 +377,7 @@ def handle_scheduled_account_assignment_deletion(  # noqa: PLR0913
             reason="scheduled_revocation",
             requester_slack_id=revoke_event.requester.id,
             requester_email=revoke_event.requester.email,
-            request_id=assignment_status.request_id,
+            request_id=request_id,
             approver_slack_id=revoke_event.approver.id,
             approver_email=revoke_event.approver.email,
             operation_type="revoke",
@@ -341,6 +385,7 @@ def handle_scheduled_account_assignment_deletion(  # noqa: PLR0913
             sso_user_principal_id=user_account_assignment.user_principal_id,
             audit_entry_type="account",
             request_source=revoke_event.request_source,
+            error_message=None if found else NOT_FOUND_AT_REVOKE,
         ),
     )
     schedule.delete_schedule(scheduler_client, revoke_event.schedule_name)
@@ -352,13 +397,12 @@ def handle_scheduled_account_assignment_deletion(  # noqa: PLR0913
         logger.exception(f"Failed to describe account {account_id} for the revocation notice: {e}")
         account_name = account_id
     subject = slack_helpers.account_subject(permission_set.name, account_name, account_id)
+    ended = f"{slack_helpers.escape_mrkdwn(permission_set.name)} removed from {slack_helpers.escape_mrkdwn(account_name)} #{account_id}"
+    if not found:
+        report_nothing_to_revoke(slack_client, revoke_event, subject, ended)
+        return
     report_scheduled_revocation(
-        cfg,
-        slack_client,
-        revoke_event,
-        subject=subject,
-        ended=f"{slack_helpers.escape_mrkdwn(permission_set.name)} removed from {slack_helpers.escape_mrkdwn(account_name)} #{account_id}",
-        untracked=f"{subject} for <@{revoke_event.requester.id}>",
+        cfg, slack_client, revoke_event, subject=subject, ended=ended, untracked=f"{subject} for <@{revoke_event.requester.id}>"
     )
 
 
@@ -371,15 +415,8 @@ def handle_scheduled_group_assignment_deletion(
 ) -> None:
     logger.info("Handling scheduled group access revokation", extra={"revoke_event": group_revoke_event})
     group_assignment = group_revoke_event.group_assignment
-    try:
-        sso.remove_user_from_group(group_assignment.identity_store_id, group_assignment.membership_id, identitystore_client)
-    except botocore.exceptions.ClientError as e:
-        if e.response.get("Error", {}).get("Code") != "ResourceNotFoundException":
-            raise
-        # Already removed, e.g. by the other of two revokes racing Approves scheduled for one grant (#212).
-        logger.warning(f"Group membership already gone, nothing to revoke: {e}")
-        schedule.delete_schedule(scheduler_client, group_revoke_event.schedule_name)
-        return
+    # Resolved now, not taken from the event: older events carry a stored membership_id, which is ignored.
+    found = remove_group_membership(group_assignment, identitystore_client)
     # As for accounts: the membership is gone, so the audit write is best-effort.
     s3.log_operation_best_effort(
         s3.AuditEntry(
@@ -395,10 +432,14 @@ def handle_scheduled_group_assignment_deletion(
             sso_user_principal_id=group_assignment.user_principal_id,
             audit_entry_type="group",
             request_source="slack",  # group requests have no CLI path
+            error_message=None if found else NOT_FOUND_AT_REVOKE,
         ),
     )
     schedule.delete_schedule(scheduler_client, group_revoke_event.schedule_name)
     group = slack_helpers.group_subject(group_assignment.group_name)
+    if not found:
+        report_nothing_to_revoke(slack_client, group_revoke_event, group, f"removed from {group}")
+        return
     report_scheduled_revocation(
         cfg,
         slack_client,
@@ -407,6 +448,30 @@ def handle_scheduled_group_assignment_deletion(
         ended=f"removed from {group}",
         untracked=f"<@{group_revoke_event.requester.id}> removed from {group}",
     )
+
+
+def remove_group_membership(group_assignment: sso.GroupAssignment, identitystore_client: IdentityStoreClient) -> bool:
+    """False when the user is not in the group, so there was nothing to remove."""
+    membership_id = sso.get_group_membership_id(
+        identitystore_client, group_assignment.identity_store_id, group_assignment.group_id, group_assignment.user_principal_id
+    )
+    if membership_id is None:
+        logger.warning("Group membership not found, nothing to revoke", extra={"group_assignment": group_assignment})
+        return False
+    try:
+        sso.remove_user_from_group(group_assignment.identity_store_id, membership_id, identitystore_client)
+    except botocore.exceptions.ClientError as e:
+        if e.response.get("Error", {}).get("Code") != "ResourceNotFoundException":
+            raise
+        # Removed between the lookup and the delete, e.g. by a racing revoke of the same access.
+        logger.warning(f"Group membership already gone, nothing to revoke: {e}")
+        return False
+    return True
+
+
+def scheduled_access(events: list[ScheduledRevokeEvent | ScheduledGroupRevokeEvent]) -> set[tuple]:
+    """The access each scheduled revoke covers, compared by sso.access_key."""
+    return {sso.access_key(schedule.revoke_target(event.revoke_event)) for event in events}
 
 
 def handle_check_on_inconsistency(  # noqa: PLR0913
@@ -420,19 +485,10 @@ def handle_check_on_inconsistency(  # noqa: PLR0913
 ) -> None:
     account_assignments = sso.get_account_assignment_information(sso_client, cfg, org_client)
     scheduled_revoke_events = schedule.get_scheduled_events(scheduler_client)
-    account_assignments_from_events = [
-        sso.AccountAssignment(
-            permission_set_arn=scheduled_event.revoke_event.user_account_assignment.permission_set_arn,
-            account_id=scheduled_event.revoke_event.user_account_assignment.account_id,
-            principal_id=scheduled_event.revoke_event.user_account_assignment.user_principal_id,
-            principal_type="USER",
-        )
-        for scheduled_event in scheduled_revoke_events
-        if isinstance(scheduled_event, ScheduledRevokeEvent)
-    ]
+    scheduled = scheduled_access(scheduled_revoke_events)
 
     for account_assignment in account_assignments:
-        if account_assignment not in account_assignments_from_events:
+        if sso.access_key(account_assignment) not in scheduled:
             account = organizations.describe_account(org_client, account_assignment.account_id)
             logger.warning("Found an inconsistent account assignment", extra={"account_assignment": account_assignment})
             mention = slack_helpers.create_slack_mention_by_principal_id(
@@ -478,19 +534,9 @@ def check_on_groups_inconsistency(  # noqa: PLR0913
     identity_store_id = sso_instance.identity_store_id
     scheduled_revoke_events = schedule.get_scheduled_events(scheduler_client)
     group_assignments = sso.get_group_assignments(identity_store_id, identitystore_client, cfg)
-    group_assignments_from_events = [
-        sso.GroupAssignment(
-            group_name=scheduled_event.revoke_event.group_assignment.group_name,
-            group_id=scheduled_event.revoke_event.group_assignment.group_id,
-            user_principal_id=scheduled_event.revoke_event.group_assignment.user_principal_id,
-            membership_id=scheduled_event.revoke_event.group_assignment.membership_id,
-            identity_store_id=scheduled_event.revoke_event.group_assignment.identity_store_id,
-        )
-        for scheduled_event in scheduled_revoke_events
-        if isinstance(scheduled_event, ScheduledGroupRevokeEvent)
-    ]
+    scheduled = scheduled_access(scheduled_revoke_events)
     for group_assignment in group_assignments:
-        if group_assignment not in group_assignments_from_events:
+        if sso.access_key(group_assignment) not in scheduled:
             logger.warning("Group assignment is not in the scheduled events", extra={"assignment": group_assignment})
             mention = slack_helpers.create_slack_mention_by_principal_id(
                 sso_user_id=group_assignment.user_principal_id,
@@ -532,32 +578,17 @@ def handle_sso_elevator_group_scheduled_revocation(  # noqa: PLR0913
     identity_store_id = sso_instance.identity_store_id
     scheduled_revoke_events = schedule.get_scheduled_events(scheduler_client)
     group_assignments = sso.get_group_assignments(identity_store_id, identitystore_client, cfg)
-    group_assignments_from_events = [
-        sso.GroupAssignment(
-            group_name=scheduled_event.revoke_event.group_assignment.group_name,
-            group_id=scheduled_event.revoke_event.group_assignment.group_id,
-            user_principal_id=scheduled_event.revoke_event.group_assignment.user_principal_id,
-            membership_id=scheduled_event.revoke_event.group_assignment.membership_id,
-            identity_store_id=scheduled_event.revoke_event.group_assignment.identity_store_id,
-        )
-        for scheduled_event in scheduled_revoke_events
-        if isinstance(scheduled_event, ScheduledGroupRevokeEvent)
-    ]
+    scheduled = scheduled_access(scheduled_revoke_events)
     for group_assignment in group_assignments:
-        if group_assignment in group_assignments_from_events:
+        if sso.access_key(group_assignment) in scheduled:
             logger.info(
                 "Group assignment already scheduled for revocation. Skipping.",
                 extra={"group_assignment": group_assignment},
             )
             continue
         else:
-            try:
-                sso.remove_user_from_group(group_assignment.identity_store_id, group_assignment.membership_id, identitystore_client)
-            except botocore.exceptions.ClientError as e:
-                if e.response.get("Error", {}).get("Code") != "ResourceNotFoundException":
-                    raise
-                # Removed since it was listed (by hand or a racing timer-fired revoke); failing here would skip the account pass.
-                logger.warning(f"Group membership already gone, nothing to revoke: {e}")
+            # Gone since it was listed (by hand or a racing timer-fired revoke): nothing to audit or report.
+            if not remove_group_membership(group_assignment, identitystore_client):
                 continue
             sweep_audit.log(
                 s3.AuditEntry(
@@ -605,18 +636,9 @@ def handle_sso_elevator_scheduled_revocation(  # noqa: PLR0913
     account_assignments = sso.get_account_assignment_information(sso_client, cfg, org_client)
     scheduled_revoke_events = schedule.get_scheduled_events(scheduler_client)
     sso_instance = sso.describe_sso_instance(sso_client, cfg.sso_instance_arn)
-    account_assignments_from_events = [
-        sso.AccountAssignment(
-            permission_set_arn=scheduled_event.revoke_event.user_account_assignment.permission_set_arn,
-            account_id=scheduled_event.revoke_event.user_account_assignment.account_id,
-            principal_id=scheduled_event.revoke_event.user_account_assignment.user_principal_id,
-            principal_type="USER",
-        )
-        for scheduled_event in scheduled_revoke_events
-        if isinstance(scheduled_event, ScheduledRevokeEvent)
-    ]
+    scheduled = scheduled_access(scheduled_revoke_events)
     for account_assignment in account_assignments:
-        if account_assignment in account_assignments_from_events:
+        if sso.access_key(account_assignment) in scheduled:
             logger.info(
                 "Account assignment already scheduled for revocation. Skipping.",
                 extra={"account_assignment": account_assignment},
@@ -684,7 +706,7 @@ def handle_discard_buttons_event(
     if message is None:
         logger.warning("Message was not found", extra={"event": event})
         return
-    if not any(slack_helpers.get_block_id(block) == "buttons" for block in message.get("blocks") or []):
+    if slack_helpers.shows_decision(message):
         logger.info("Buttons were not found", extra={"event": event})
         return
 

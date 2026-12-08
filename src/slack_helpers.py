@@ -28,7 +28,7 @@ import config
 import entities
 import sso
 from entities import BaseModel
-from errors import AuditWriteError, PostGrantError, ShownOnRequest
+from errors import ShownOnRequest
 
 # ruff: noqa: ANN102, PGH003
 
@@ -409,9 +409,17 @@ class RequestState(BaseModel):
         return cls(icon=":repeat:", word="Extended", status=f"{decided_by} · extended by {newer_request}")
 
     @classmethod
-    def granted_not_scheduled(cls) -> "RequestState":
-        status = "Access is live; the inconsistency check will remove it, or revoke manually · details in thread"
-        return cls(icon=":warning:", word="Granted", status=status)
+    def provisioning(cls, decided_by: str, ends_at: datetime.datetime) -> "RequestState":
+        status = f"{decided_by} · Identity Center is still provisioning; access will be revoked at {slack_time(ends_at)}"
+        return cls(icon=":hourglass_flowing_sand:", word="Granted", status=status)
+
+    @classmethod
+    def unconfirmed(cls, decided_by: str, ends_at: datetime.datetime) -> "RequestState":
+        status = (
+            f"{decided_by} · could not confirm the grant; any access will be revoked at {slack_time(ends_at)} "
+            "or sooner by an earlier revoke · details in thread"
+        )
+        return cls(icon=":warning:", word="Unconfirmed", status=status)
 
 
 def build_request_message(card: RequestCard, state: RequestState) -> tuple[str, list[dict]]:
@@ -521,40 +529,38 @@ def report_grant_outcome(  # noqa: PLR0913
     card: RequestCard,
     decided_by: str,
     auto: bool,
-    duration: timedelta,
-    replaced: list,
+    result: access_control.GrantResult | None,
     error: Exception | None,
     dm_requester: bool,
 ) -> None:
-    """Shows how a grant ended on its request message, in the thread and by DM.
-    Raises ShownOnRequest for a failed grant once the request shows it."""
+    """Shows how a grant ended on its request message, in the thread and by DM: result when it ended, else
+    error. Raises ShownOnRequest for a failed grant once the request shows it."""
     requester = card.requester_slack_id
-    if error is None or isinstance(error, AuditWriteError):
-        # The revocation is scheduled either way; a missing audit record is only flagged in the thread.
-        ends_at = datetime.datetime.now(timezone.utc) + duration
-        update_request_message(client, channel_id, ts, card, RequestState.approved(decided_by, ends_at, auto))
-        text = f"<@{requester}> access granted, ends at {slack_time(ends_at)}"
-        if error is not None:
-            text += f", but the audit record could not be written: {error}"
-            replaced = error.replaced
+    if result is not None:
+        ends_at = slack_time(result.ends_at)
+        if result.unconfirmed is not None:
+            state = RequestState.unconfirmed(decided_by, result.ends_at)
+            text = (
+                f"SSO Elevator could not confirm whether access was granted: {result.unconfirmed}. "
+                f"If it was, it will be revoked at {ends_at}; an earlier revoke of the same access stays scheduled, "
+                "so access may end sooner. If access does not work, submit the request again."
+            )
+        elif result.provisioning:
+            state = RequestState.provisioning(decided_by, result.ends_at)
+            text = f"access approved; Identity Center is still provisioning it, and it will be revoked at {ends_at}"
+        else:
+            state = RequestState.approved(decided_by, result.ends_at, auto)
+            text = f"access granted, ends at {ends_at}"
+            if result.warnings:
+                text += ", but " + "; ".join(result.warnings)
+        update_request_message(client, channel_id, ts, card, state)
         # Sent even when the update failed, so a stale card is never the only signal.
-        post_thread_reply(client, channel_id, ts, text)
+        post_thread_reply(client, channel_id, ts, f"<@{requester}> {text}")
         if dm_requester:
-            send_dm(client, requester, f"Access granted: {card.subject}, ends at {slack_time(ends_at)}.")
-        mark_requests_extended(client, replaced, card.subject, channel_id, ts)
+            send_dm(client, requester, f"{card.subject}: {text}")
+        mark_requests_extended(client, result.replaced, card.subject, channel_id, ts)
         return
-    if isinstance(error, PostGrantError):
-        text = (
-            f"<@{requester}> access granted, but its automatic revocation could not be scheduled: {error}. "
-            "The inconsistency check will remove it, or revoke it manually."
-        )
-        update_request_message(client, channel_id, ts, card, RequestState.granted_not_scheduled())
-        post_thread_reply(client, channel_id, ts, text)
-        if dm_requester:
-            send_dm(client, requester, text)
-        # The older requests' schedules may be gone already, so they no longer end when they say.
-        mark_requests_extended(client, error.replaced, card.subject, channel_id, ts)
-        return
+    assert error is not None
     text = f"Granting access failed: {error}"
     updated = update_request_message(client, channel_id, ts, card, RequestState.failed_with("Granting access failed"))
     replied = post_thread_reply(client, channel_id, ts, text)
@@ -565,26 +571,13 @@ def report_grant_outcome(  # noqa: PLR0913
     raise error
 
 
-def grant_conflict_reply(approver_slack_id: str) -> str:
-    return (
-        f"<@{approver_slack_id}> another grant for this request is already running, please wait for its result. "
-        "If no 'access granted' follows, ask the requester to submit again."
-    )
-
-
 def already_decided_reply(approver_slack_id: str) -> str:
-    return f"<@{approver_slack_id}> this request was already decided by another click, see its status above."
+    return f"<@{approver_slack_id}> this request was already decided, see its status above."
 
 
-def decided_elsewhere(client: WebClient, channel_id: str, ts: str) -> bool:
-    """Whether another click already took the request off Pending (#212). Checked before painting
-    Processing, which could otherwise land on top of that click's final state. Unreadable counts as pending."""
-    try:
-        message = get_message_from_timestamp(channel_id, ts, client)
-    except Exception as e:
-        logger.exception(f"Failed to re-read request message {ts}, treating it as still pending: {e}")
-        return False
-    return message is not None and not any(b.get("block_id") == "buttons" for b in message.get("blocks") or [])
+def shows_decision(message: dict) -> bool:
+    """Whether a request message has lost its buttons: Processing or decided."""
+    return not any(get_block_id(b) == "buttons" for b in message.get("blocks") or [])
 
 
 def discard_request(  # noqa: PLR0913
@@ -632,6 +625,13 @@ def end_request_message(  # noqa: PLR0913
     client.chat_update(channel=channel_id, ts=message_ts, blocks=blocks, text=text)
     post_thread_reply(client, channel_id, message_ts, reply)
     return True
+
+
+def card_shows_access(message: dict) -> bool:
+    """Whether a request message says its access is live: Approved, Auto-approved or Granted (still provisioning)."""
+    title = next((b for b in message.get("blocks") or [] if b.get("block_id") == "title"), None)
+    text = jp.search("text.text", title) or ""
+    return any(f" *{word} · " in text for word in ("Approved", "Auto-approved", "Granted"))
 
 
 def pending_request(message: dict) -> "RequestForAccess | RequestForGroupAccess | None":

@@ -56,12 +56,18 @@ Known weaknesses we chose not to fix, and why. Report anything not listed here a
 
 ### Async Retries Are Off Only for Function Errors
 
-- **What.** The `live` alias has `maximum_retry_attempts = 0`, so Lambda does not retry a Slack
-  lazy listener (approve, deny) after a function error. Lambda still redelivers an async event
-  after throttling or a Lambda system error, which can repeat its Slack posts or grant.
-- **Why accepted.** Lambda offers no setting that turns off those redeliveries.
-- **Mitigation.** Redelivery needs the function to be throttled or Lambda to fail internally.
-  Watch the function's `Throttles` metric.
+- **What.** A deferred Slack run (Approve, Discard, a form submission) takes its stored item by
+  deleting it before it starts. A run that fails after that is lost, and the user has to click or
+  submit again. Its reference message reaches the dead-letter topic only if the run times out or
+  crashes outside its listener; Bolt catches errors raised inside a listener. The `live` alias has
+  `maximum_retry_attempts = 0`, because a retry would only find its item gone.
+- **Why accepted.** Keeping the item until the run finishes would let a redelivered event run
+  the same click twice, repeating its Slack posts or grant. Asking the user to click again is
+  the safer failure.
+- **Mitigation.** With `aws_sns_topic_subscription_email` set, the dead-letter message names the
+  listener and the Slack user ([dead-letter messages](architecture.md#dead-letter-messages)).
+  Lambda's own redeliveries, after throttling or a Lambda system error, find the item gone and
+  do nothing.
 
 ### The 5.0.0 Upgrade Has Downtime
 
@@ -96,14 +102,25 @@ Known weaknesses we chose not to fix, and why. Report anything not listed here a
   then the record. A grant whose audit write failed shows a warning in its Slack thread and, when
   S3 accepts it, an `incomplete` entry.
 
-### Access Outlives Its Expiry When Both Audit and Scheduling Fail
+### An Extension Requested Near Expiry Can End Access Early
 
-- **What.** If the grant audit write and the revocation schedule both fail, nothing revokes the
-  access at its end time. It lasts until the next reconciliation sweep (daily by default).
-- **Why accepted.** Rolling the grant back can fail too, and for a group it would remove a
-  membership the user may have had before the request.
-- **Mitigation.** Slack marks the request as not scheduled and says the inconsistency check will
-  remove it. Revoke it manually for a faster end.
+- **What.** A new grant of access the user already holds replaces the earlier revoke only once
+  IAM Identity Center confirms it. If the earlier revoke fires while the new grant is still being
+  created, it removes the access. The new request still shows Granted until its own end time.
+- **Why accepted.** The failure is toward less access, never more.
+- **Mitigation.** The earlier request shows Ended in Slack. The user requests again.
+
+### A Click and Request Expiry Can Cross
+
+- **What.** Expiry takes no [click lock](architecture.md#click-lock). If the revoker shows a
+  request as Expired in the moment between a click's read of the request and its Processing
+  update, the click still grants. The other way round, a revoker that read the request while it
+  was Pending can show Expired over Approved, so live access looks expired.
+- **Why accepted.** The window is under a second. The click's read of the request already stops
+  a click that Lambda held for minutes. Making expiry take the lock would give the revoker access
+  to the requester's table.
+- **Mitigation.** The grant has its normal revoke schedule and audit record, so access still ends
+  on time and the audit log shows it.
 
 ## Closed
 
@@ -113,3 +130,9 @@ Before 5.0.0 the Lambda took the CLI caller's identity from the API Gateway even
 allowed `lambda:InvokeFunction` on it could invoke it directly with an event naming another
 user. The CLI now sends a presigned `sts:GetCallerIdentity` proof, and the Lambda takes the
 identity from STS's answer.
+
+### Access Could Outlive Its Expiry When Scheduling Failed (Fixed After 5.0.1)
+
+Up to 5.0.1 the requester granted first and scheduled the revocation last, so a failed schedule
+or a Lambda timeout during the grant left access live until the next reconciliation sweep. The
+revocation is now scheduled before the grant, and nothing is granted if scheduling fails.

@@ -1,6 +1,7 @@
 import datetime
+from dataclasses import dataclass, field
 from enum import Enum
-from typing import FrozenSet, Literal, Optional
+from typing import Callable, FrozenSet, Literal, Optional
 
 import boto3
 
@@ -10,7 +11,6 @@ import s3
 import schedule
 import sso
 from entities import BaseModel
-from errors import AuditWriteError, PostGrantError
 from events import GroupRevokeEvent, RevokeEvent
 from statement import GroupStatement, Statement, get_affected_group_statements, get_affected_statements, requester_allowed
 
@@ -19,9 +19,26 @@ cfg = config.get_config()
 
 session = boto3._get_default_session()
 org_client = session.client("organizations")
-sso_client = session.client("sso-admin")
-identitystore_client = session.client("identitystore")
-schedule_client = session.client("scheduler")
+schedule_client = session.client("scheduler", config=config.SCHEDULER_BOTO_CONFIG)
+schedule_create_client = session.client("scheduler", config=config.SCHEDULER_CREATE_BOTO_CONFIG)
+
+# Identity Center clients per invocation route: sso-admin, identitystore, and their create-call twins.
+SLACK_ROUTE_CLIENTS = (
+    session.client("sso-admin", config=config.IDENTITY_CENTER_BOTO_CONFIG),
+    session.client("identitystore", config=config.IDENTITY_CENTER_BOTO_CONFIG),
+    session.client("sso-admin", config=config.IDENTITY_CENTER_CREATE_BOTO_CONFIG),
+    session.client("identitystore", config=config.IDENTITY_CENTER_CREATE_BOTO_CONFIG),
+)
+_cli_sso = session.client("sso-admin", config=config.CLI_IDENTITY_CENTER_BOTO_CONFIG)
+_cli_identitystore = session.client("identitystore", config=config.CLI_IDENTITY_CENTER_BOTO_CONFIG)
+CLI_ROUTE_CLIENTS = (_cli_sso, _cli_identitystore, _cli_sso, _cli_identitystore)
+sso_client, identitystore_client, sso_create_client, identitystore_create_client = SLACK_ROUTE_CLIENTS
+
+
+def use_route_clients(cli: bool) -> None:
+    """lambda_handler calls this per invocation, since a warm container serves both routes."""
+    global sso_client, identitystore_client, sso_create_client, identitystore_create_client  # noqa: PLW0603
+    sso_client, identitystore_client, sso_create_client, identitystore_create_client = CLI_ROUTE_CLIENTS if cli else SLACK_ROUTE_CLIENTS
 
 
 class DecisionReason(Enum):
@@ -358,6 +375,69 @@ def _ends_request(decision: AccessRequestDecision | ApproveRequestDecision) -> b
     )
 
 
+@dataclass
+class GrantResult:
+    """How a grant ended; a refused grant raises sso.GrantRejected instead. The new revoke stays scheduled at ends_at.
+    provisioning: Identity Center was still creating the assignment at the deadline; every revoke is kept.
+    unconfirmed: why the grant's outcome is unknown, None when it is known; every revoke of the same access is kept.
+    replaced: the earlier revokes of the same access this grant deleted, so their requests show Extended.
+    warnings: what went wrong after a confirmed grant, for the request's thread."""
+
+    ends_at: datetime.datetime
+    provisioning: bool = False
+    unconfirmed: str | None = None
+    replaced: list[RevokeEvent | GroupRevokeEvent] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+
+def _grant_revoke_first(
+    revoke_event: RevokeEvent | GroupRevokeEvent,
+    grant: Callable[[], bool],
+    audit: Callable[..., Exception | None],
+    start_granting: Callable[[], None] | None,
+) -> GrantResult:
+    """Schedules the revoke, then grants: no failure can leave access live without a revoke. grant() returns
+    False while still provisioning and raises sso.GrantRejected when nothing was granted; any other error
+    leaves the outcome unknown. Only a confirmed grant replaces older revokes of the same access.
+    start_granting, a click's lock, runs first; once it returns, no other click may take the request."""
+    ends_at = schedule.revoke_ends_at(revoke_event.permission_duration)
+    if start_granting is not None:
+        start_granting()
+    schedule.create_revoke_schedule(schedule_create_client, revoke_event, ends_at)
+    try:
+        done = grant()
+    except sso.GrantRejected:
+        try:
+            schedule.delete_schedule(schedule_client, revoke_event.schedule_name)
+        except Exception as e:
+            # The revoker finds nothing to revoke and removes the schedule then.
+            logger.exception(f"Failed to delete the revoke schedule of a refused grant: {e}")
+        raise
+    except Exception as e:
+        reason = str(e) or type(e).__name__  # TimeoutError() has no message, and the outcome is still unknown
+        logger.exception(f"Grant outcome unknown, keeping every revoke of this access: {reason}")
+        audit("incomplete", f"grant outcome unknown: {reason}")
+        return GrantResult(ends_at=ends_at, unconfirmed=reason)
+    if not done:
+        audit("incomplete", "provisioning still in progress at deadline")
+        return GrantResult(ends_at=ends_at, provisioning=True)
+
+    result = GrantResult(ends_at=ends_at)
+    # A failed audit write must not cost the replacement (#238); CloudWatch keeps the entry.
+    if audit_error := audit("grant"):
+        audit("incomplete", f"granted but grant audit write failed: {audit_error}")
+        result.warnings.append(f"the audit record could not be written: {audit_error}")
+    try:
+        result.replaced, failures = schedule.replace_older_revokes(schedule_client, revoke_event, ends_at)
+    except Exception as e:
+        logger.exception(f"Failed to replace older revokes of the same access: {e}")
+        failures = [e]
+    result.warnings.extend(
+        f"an earlier revoke of this access could not be removed, so access may end at that earlier time: {e}" for e in failures
+    )
+    return result
+
+
 def execute_decision(  # noqa: PLR0913
     decision: AccessRequestDecision | ApproveRequestDecision,
     permission_set_name: str,
@@ -376,12 +456,12 @@ def execute_decision(  # noqa: PLR0913
     verified_user_id: str,
     channel_id: str,
     message_ts: str,
-) -> list[RevokeEvent | GroupRevokeEvent] | None:
+    start_granting: Callable[[], None] | None,
+) -> GrantResult | None:
     """Grants the access. Returns None when the decision grants nothing (auditing a
-    denial that ends the request as "declined"), else the revoke events of earlier
-    requests this grant replaced. Any failure is audited as "incomplete" and re-raised:
-    PostGrantError when the assignment exists but scheduling its revocation failed,
-    AuditWriteError when it is scheduled but the grant audit write failed."""
+    denial that ends the request as "declined"), else how the grant ended. A failure,
+    which leaves nothing granted, is audited as "incomplete" and re-raised.
+    start_granting: the click lock's, run just before the revoke is scheduled; None without a click."""
     logger.info("Executing decision")
     if not decision.grant:
         if _ends_request(decision):
@@ -407,17 +487,14 @@ def execute_decision(  # noqa: PLR0913
             )
         return None
 
-    # Any failure from here on logs an "incomplete" entry. Once access is live, the
-    # entry names the failed step and carries the grant entry's request_id.
+    # Any failure from here on logs an "incomplete" entry naming it.
     sso_user_principal_id = "NA"
     request_id = "NA"
     role_name = permission_set_name
     secondary_domain_was_used = False
-    failed_step = ""
-    audit_error = None
 
-    def log_incomplete(error_message: str) -> None:
-        s3.log_operation_best_effort(
+    def audit(operation_type: Literal["grant", "incomplete"], error_message: str | None = None) -> Exception | None:
+        return s3.log_operation_best_effort(
             s3.AuditEntry(
                 account_id=account_id,
                 role_name=role_name,
@@ -427,7 +504,7 @@ def execute_decision(  # noqa: PLR0913
                 approver_slack_id=approver.id,
                 approver_email=approver.email,
                 request_id=request_id,
-                operation_type="incomplete",
+                operation_type=operation_type,
                 permission_duration=permission_duration,
                 sso_user_principal_id=sso_user_principal_id,
                 audit_entry_type="account",
@@ -453,7 +530,7 @@ def execute_decision(  # noqa: PLR0913
             # to a different person via the secondary-domain fallback), silently
             # granting to someone other than the verified caller. If
             # verified_user_id no longer names a real Identity Store user,
-            # create_account_assignment_and_wait_for_result below fails outright
+            # the create call below fails outright
             # rather than silently substituting a different, currently-resolvable
             # user -- fail closed instead of granting to the wrong person.
             # A "cli" request without one fails closed (#194 B6) rather than falling
@@ -474,71 +551,28 @@ def execute_decision(  # noqa: PLR0913
             permission_set_arn=permission_set.arn,
             user_principal_id=sso_user_principal_id,
         )
-
-        logger.info("Creating account assignment", extra={"account_assignment": account_assignment})
-
-        account_assignment_status = sso.create_account_assignment_and_wait_for_result(
-            sso_client,
-            account_assignment,
-        )
-        request_id = account_assignment_status.request_id
-
-        # A failed audit write must not cost the revocation schedule (#238); CloudWatch keeps the entry.
-        audit_error = s3.log_operation_best_effort(
-            s3.AuditEntry(
-                account_id=account_id,
-                role_name=permission_set.name,
-                reason=reason,
-                requester_slack_id=requester.id,
-                requester_email=requester.email,
-                approver_slack_id=approver.id,
-                approver_email=approver.email,
-                request_id=request_id,
-                operation_type="grant",
-                permission_duration=permission_duration,
-                sso_user_principal_id=sso_user_principal_id,
-                audit_entry_type="account",
-                secondary_domain_was_used=secondary_domain_was_used,
-                request_source=request_source,
-                verified_arn=verified_arn,
-            ),
-        )
-
-        failed_step = _scheduling_failed_step(audit_error)
-        replaced = schedule.schedule_revoke_event(
-            permission_duration=permission_duration,
-            schedule_client=schedule_client,
+        revoke_event = RevokeEvent(
+            schedule_name=schedule.revoke_schedule_name(),
             approver=approver,
             requester=requester,
             user_account_assignment=account_assignment,
+            permission_duration=permission_duration,
             channel_id=channel_id,
             message_ts=message_ts,
             request_source=request_source,
         )
+
+        def grant() -> bool:
+            nonlocal request_id
+            logger.info("Creating account assignment", extra={"account_assignment": account_assignment})
+            status = sso.grant_account_assignment(sso_create_client, sso_client, account_assignment)
+            request_id = status.request_id
+            return sso.AccountAssignmentStatus.is_ready(status)
+
+        return _grant_revoke_first(revoke_event, grant, audit, start_granting)
     except Exception as e:
-        if sso.is_grant_conflict(e):
-            # A racing click's grant owns this request and writes its own audit entry (#212).
-            raise
-        log_incomplete(f"{failed_step}{e}")
-        if failed_step and (audit_error or not isinstance(e, PostGrantError)):
-            raise _post_grant_error(e, audit_error) from e
+        audit("incomplete", str(e))
         raise
-    if audit_error:
-        log_incomplete(f"granted but grant audit write failed: {audit_error}")
-        raise AuditWriteError(str(audit_error), replaced) from audit_error
-    return replaced
-
-
-def _scheduling_failed_step(audit_error: Exception | None) -> str:
-    if audit_error:
-        return f"granted but grant audit write failed: {audit_error}; revoke scheduling failed: "
-    return "granted but revoke scheduling failed: "
-
-
-def _post_grant_error(e: Exception, audit_error: Exception | None) -> PostGrantError:
-    # Once access is live the failure is a PostGrantError, which callers show differently.
-    also = f"; the grant audit record could not be written either: {audit_error}" if audit_error else ""
-    return PostGrantError(f"{e}{also}", getattr(e, "replaced", None))
 
 
 def execute_decision_on_group_request(  # noqa: PLR0913
@@ -551,7 +585,8 @@ def execute_decision_on_group_request(  # noqa: PLR0913
     identity_store_id: str,
     channel_id: str,
     message_ts: str,
-) -> list[RevokeEvent | GroupRevokeEvent] | None:
+    start_granting: Callable[[], None] | None,
+) -> GrantResult | None:
     """Same contract as execute_decision, for group membership."""
     logger.info("Executing decision")
     if not decision.grant:
@@ -577,25 +612,22 @@ def execute_decision_on_group_request(  # noqa: PLR0913
             )
         return None
 
-    # Same "incomplete" handling as execute_decision; membership_id plays request_id's role.
     sso_user_principal_id = "NA"
     membership_id = "NA"
     secondary_domain_was_used = False
-    failed_step = ""
-    audit_error = None
 
-    def log_incomplete(error_message: str) -> None:
-        s3.log_operation_best_effort(
+    def audit(operation_type: Literal["grant", "incomplete"], error_message: str | None = None) -> Exception | None:
+        return s3.log_operation_best_effort(
             s3.AuditEntry(
                 group_name=group.name,
                 group_id=group.id,
-                group_membership_id=membership_id or "NA",
+                group_membership_id=membership_id,
                 reason=reason,
                 requester_slack_id=requester.id,
                 requester_email=requester.email,
                 approver_slack_id=approver.id,
                 approver_email=approver.email,
-                operation_type="incomplete",
+                operation_type=operation_type,
                 permission_duration=permission_duration,
                 sso_user_principal_id=sso_user_principal_id,
                 audit_entry_type="group",
@@ -612,68 +644,28 @@ def execute_decision_on_group_request(  # noqa: PLR0913
             email=requester.email,
             cfg=cfg,
         )
-
-        if membership_id := sso.is_user_in_group(
+        group_assignment = sso.GroupAssignment(
             identity_store_id=identity_store_id,
+            group_name=group.name,
             group_id=group.id,
-            sso_user_id=sso_user_principal_id,
-            identity_store_client=identitystore_client,
-        ):
-            logger.info(
-                "User is already in the group",
-                extra={"group_id": group.id, "user_id": sso_user_principal_id, "membership_id": membership_id},
-            )
-        else:
-            membership_id = sso.add_user_to_a_group(group.id, sso_user_principal_id, identity_store_id, identitystore_client)[
-                "MembershipId"
-            ]
-            logger.info(
-                "User added to the group", extra={"group_id": group.id, "user_id": sso_user_principal_id, "membership_id": membership_id}
-            )
-
-        audit_error = s3.log_operation_best_effort(
-            s3.AuditEntry(
-                group_name=group.name,
-                group_id=group.id,
-                group_membership_id=membership_id,
-                reason=reason,
-                requester_slack_id=requester.id,
-                requester_email=requester.email,
-                approver_slack_id=approver.id,
-                approver_email=approver.email,
-                operation_type="grant",
-                permission_duration=permission_duration,
-                audit_entry_type="group",
-                request_source="slack",  # group requests have no CLI path
-                sso_user_principal_id=sso_user_principal_id,
-                secondary_domain_was_used=secondary_domain_was_used,
-            ),
+            user_principal_id=sso_user_principal_id,
         )
-
-        failed_step = _scheduling_failed_step(audit_error)
-        replaced = schedule.schedule_group_revoke_event(
-            permission_duration=permission_duration,
-            schedule_client=schedule_client,
+        revoke_event = GroupRevokeEvent(
+            schedule_name=schedule.revoke_schedule_name(),
             approver=approver,
             requester=requester,
-            group_assignment=sso.GroupAssignment(
-                identity_store_id=identity_store_id,
-                group_name=group.name,
-                group_id=group.id,
-                user_principal_id=sso_user_principal_id,
-                membership_id=membership_id,
-            ),
+            group_assignment=group_assignment,
+            permission_duration=permission_duration,
             channel_id=channel_id,
             message_ts=message_ts,
         )
+
+        def grant() -> bool:
+            nonlocal membership_id
+            membership_id = sso.grant_group_membership(identitystore_create_client, identitystore_client, group_assignment)
+            return True
+
+        return _grant_revoke_first(revoke_event, grant, audit, start_granting)
     except Exception as e:
-        if sso.is_grant_conflict(e):
-            raise  # As in execute_decision: the racing click audits its own grant.
-        log_incomplete(f"{failed_step}{e}")
-        if failed_step and (audit_error or not isinstance(e, PostGrantError)):
-            raise _post_grant_error(e, audit_error) from e
+        audit("incomplete", str(e))
         raise
-    if audit_error:
-        log_incomplete(f"granted but grant audit write failed: {audit_error}")
-        raise AuditWriteError(str(audit_error), replaced) from audit_error
-    return replaced

@@ -1,6 +1,6 @@
 module "access_revoker" {
   source  = "terraform-aws-modules/lambda/aws"
-  version = "8.8.2"
+  version = "8.13.0"
 
   function_name = var.revoker_lambda_name
   description   = "Revokes temporary permissions"
@@ -145,7 +145,10 @@ data "aws_iam_policy_document" "revoker" {
     actions = [
       "sso:ListAccountAssignments",
       "sso:DeleteAccountAssignment",
-      "sso:DescribeAccountAssignmentDeletionStatus"
+      "sso:DescribeAccountAssignmentDeletionStatus",
+      # A revoke that finds no assignment checks whether a grant is still creating it.
+      "sso:ListAccountAssignmentCreationStatus",
+      "sso:DescribeAccountAssignmentCreationStatus",
     ]
     resources = [
       "arn:aws:sso:::instance/*",
@@ -178,6 +181,7 @@ data "aws_iam_policy_document" "revoker" {
       "identitystore:ListGroups",
       "identitystore:DescribeGroup",
       "identitystore:ListGroupMemberships",
+      "identitystore:GetGroupMembershipId",
       "identitystore:DeleteGroupMembership"
     ]
     resources = ["*"]
