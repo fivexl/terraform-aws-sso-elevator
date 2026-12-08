@@ -337,6 +337,24 @@ def test_deferred_run_raises_when_dynamodb_fails(env, error):
         env.main.lambda_handler({"lazy_ref": "lazy#" + "0" * 32}, CONTEXT)
 
 
+def test_deferred_run_whose_listener_raises_returns_normally(env):
+    """Bolt catches a listener's error, so the run ends without a Lambda error and nothing reaches the dead-letter topic."""
+    env.main.lambda_handler(_slack_event(_button("approve"), timestamp=int(time.time())), CONTEXT)
+    reference = _reference(env)
+
+    def handle_button_click(body: dict) -> None:
+        env.calls.append(body)
+        raise RuntimeError("listener failed")
+
+    for listener in env.main.app._listeners:
+        if listener.lazy_functions and listener.lazy_functions[0].__name__ == "handle_button_click":
+            listener.lazy_functions = [handle_button_click]
+
+    assert env.main.lambda_handler(reference, CONTEXT) == {"statusCode": 200}
+    assert len(env.calls) == 1
+    assert env.table.items == {}
+
+
 # ---------------------------------------------------------------------------
 # Fail closed
 # ---------------------------------------------------------------------------

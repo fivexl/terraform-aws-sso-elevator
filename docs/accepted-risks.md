@@ -59,7 +59,7 @@ Known weaknesses we chose not to fix, and why. Report anything not listed here a
 - **What.** A deferred Slack run (Approve, Discard, a form submission) takes its stored item by
   deleting it before it starts. A run that fails after that is lost, and the user has to click or
   submit again. Its reference message reaches the dead-letter topic only if the run times out or
-  crashes; Bolt catches errors raised inside a listener. The `live` alias has
+  crashes outside its listener; Bolt catches errors raised inside a listener. The `live` alias has
   `maximum_retry_attempts = 0`, because a retry would only find its item gone.
 - **Why accepted.** Keeping the item until the run finishes would let a redelivered event run
   the same click twice, repeating its Slack posts or grant. Asking the user to click again is
