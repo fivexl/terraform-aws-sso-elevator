@@ -1,6 +1,6 @@
-FROM ghcr.io/astral-sh/uv:0.13.10@sha256:a3ea1357342c1a4bf9a0c53a3deb1b55379aefa037338d8113d5771efa01774f AS uv
+FROM ghcr.io/astral-sh/uv:0.13.13@sha256:b22461f453ec935bce4a4c3f81f6a0b108868936a28d19ba268187a561bb27af AS uv
 
-FROM public.ecr.aws/lambda/python:3.14@sha256:76cca2fae40215054fbe9fb922ac58aeeff727a6773aaf9d8a912b40ffab6460
+FROM public.ecr.aws/lambda/python:3.15@sha256:95414c25ed13d02da0b0316406af4fe85840173ac134a0cc086a0564e60742c7
 
 # Copy uv from the official image
 COPY --from=uv /uv /bin/uv
