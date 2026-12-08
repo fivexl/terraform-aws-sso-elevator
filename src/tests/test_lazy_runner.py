@@ -102,8 +102,8 @@ def _slack_event(payload: dict, *, timestamp: int, secret: str = SIGNING_SECRET,
 
 
 @pytest.fixture
-def env(monkeypatch):
-    """main imported with a real Bolt app, every listener's own code swapped for a recorder."""
+def bolt(monkeypatch):
+    """main imported with a real Bolt app and its real listeners."""
     monkeypatch.delenv("AWS_LAMBDA_INITIALIZATION_TYPE", raising=False)
     secrets_by_name = {"/test/slack-bot-token": "xoxb-test", "/test/slack-signing-secret": SIGNING_SECRET}
     aws_client = MagicMock()
@@ -122,16 +122,24 @@ def env(monkeypatch):
         mock_default_session.return_value.client.return_value = aws_client
         import main
 
-        table, lambda_client, calls = FakeTable(), MagicMock(), []
+        table, lambda_client = FakeTable(), MagicMock()
         main.lazy.dynamodb, main.lazy.deferred_dynamodb, main.lazy.lambda_client = table, table, lambda_client
-        lazy_listeners = [listener for listener in main.app._listeners if listener.lazy_functions]
-        names = []
-        for index, listener in enumerate(lazy_listeners):
-            names.extend(f.__name__ for f in listener.lazy_functions)
-            listener.ack_function, listener.arg_names = (lambda ack: ack()), ["ack"]
-            listener.lazy_functions = [_recorder(listener.lazy_functions[0].__name__, index, calls)]
-        assert names == LAZY_LISTENERS
-        yield SimpleNamespace(main=main, table=table, lambda_client=lambda_client, calls=calls, slack=slack.return_value)
+        yield SimpleNamespace(main=main, table=table, lambda_client=lambda_client, slack=slack.return_value)
+
+
+@pytest.fixture
+def env(bolt):
+    """bolt, with every listener's own code swapped for a recorder."""
+    calls = []
+    lazy_listeners = [listener for listener in bolt.main.app._listeners if listener.lazy_functions]
+    names = []
+    for index, listener in enumerate(lazy_listeners):
+        names.extend(f.__name__ for f in listener.lazy_functions)
+        listener.ack_function, listener.arg_names = (lambda ack: ack()), ["ack"]
+        listener.lazy_functions = [_recorder(listener.lazy_functions[0].__name__, index, calls)]
+    assert names == LAZY_LISTENERS
+    bolt.calls = calls
+    return bolt
 
 
 def _recorder(name: str, index: int, calls: list):  # noqa: ANN202
@@ -437,3 +445,93 @@ def test_slack_gets_its_answer_well_within_3_seconds_when_aws_and_slack_never_an
     aws_failure, slack_failure = (call.args[0] for call in log_exception.call_args_list)
     assert first_failure in aws_failure and "timeout" in aws_failure.lower()
     assert "Could not tell the user" in slack_failure and "timed out" in slack_failure
+
+
+# ---------------------------------------------------------------------------
+# The management account of a delegated deployment, through the real form listeners
+# ---------------------------------------------------------------------------
+
+MANAGEMENT = "999999999999"
+MEMBER = "222222222222"
+HINT = "Use the group-access shortcut for the management account."
+
+
+def _access_form(account_id: str, private_metadata: str = "") -> dict:
+    payload = _view("request_for__account_access_submitted")
+    payload["view"]["private_metadata"] = private_metadata
+    payload["view"]["state"]["values"] = {
+        "duration_picker": {"duration_picker_action": {"type": "static_select", "selected_option": {"value": "01:00"}}},
+        "provide_reason": {"provided_reason": {"type": "plain_text_input", "value": "debugging"}},
+        "select_account": {"selected_account": {"type": "static_select", "selected_option": {"value": account_id}}},
+        "select_permission_set": {"selected_permission_set": {"type": "static_select", "selected_option": {"value": "Foo"}}},
+    }
+    return payload
+
+
+@pytest.fixture
+def form(bolt):
+    """bolt with the real access-form ack and handler. process_access_request, which posts the approval card, is recorded."""
+    main = bolt.main
+    with (
+        patch.object(main, "cfg", main.cfg.model_copy(update={"management_account_request_hint": HINT})),
+        patch.object(main, "process_access_request") as process,
+        patch.object(main.slack_helpers, "get_user", return_value=SimpleNamespace(id="U1", email="req@example.com")),
+        patch.object(
+            main.organizations, "describe_account", side_effect=lambda _c, account_id: main.entities.aws.Account(id=account_id, name="a")
+        ),
+        patch.object(WebClient, "chat_postMessage") as post,
+    ):
+        bolt.process, bolt.post = process, post
+        yield bolt
+
+
+def _submit(env: SimpleNamespace, payload: dict) -> dict:
+    """Submit the form, then run the deferred run it started. Returns Slack's answer to the submit."""
+    env.lambda_client.invoke.reset_mock()
+    response = env.main.lambda_handler(_slack_event(payload, timestamp=int(time.time())), CONTEXT)
+    assert response["statusCode"] == 200  # noqa: PLR2004
+    assert env.main.lambda_handler(_reference(env), CONTEXT) == {"statusCode": 200}
+    return json.loads(response["body"]) if response.get("body") else {}
+
+
+def test_management_account_keeps_the_form_open_with_the_hint_and_posts_nothing(form):
+    answer = _submit(form, _access_form(MANAGEMENT, private_metadata=MANAGEMENT))
+
+    assert answer == {"response_action": "errors", "errors": {"select_account": HINT}}
+    # Bolt still started the deferred run (_submit found its reference); the handler's own check stopped it.
+    form.process.assert_not_called()
+    form.post.assert_not_called()
+
+    answer = _submit(form, _access_form(MEMBER, private_metadata=MANAGEMENT))
+
+    assert answer == {}
+    form.process.assert_called_once()
+    assert form.process.call_args.kwargs["request"].account_id == MEMBER
+
+
+def test_management_account_is_submitted_when_the_deployment_is_not_delegated(form):
+    answer = _submit(form, _access_form(MANAGEMENT))
+
+    assert answer == {}
+    form.process.assert_called_once()
+    assert form.process.call_args.kwargs["request"].account_id == MANAGEMENT
+
+
+@pytest.mark.parametrize("view_known", [True, False], ids=["views_update", "views_open-fallback"])
+def test_populated_form_carries_the_management_account_and_still_lists_it(form, view_known):
+    main = form.main
+    accounts = [main.entities.aws.Account(id=a, name=a) for a in (MANAGEMENT, MEMBER)]
+    permission_sets = [main.entities.aws.PermissionSet(name="Foo", arn="arn:ps", description=None)]
+    client = MagicMock()
+    with (
+        patch.object(main.organizations, "get_accounts_from_config_with_cache", return_value=(accounts, MANAGEMENT)),
+        patch.object(main.sso, "get_permission_sets_from_config_with_cache", return_value=permission_sets),
+        patch.dict(main.user_view_map, {"U1:request_for__account_access_submitted": "V1"} if view_known else {}, clear=True),
+    ):
+        main.load_select_options_for_account_access_request(client, _shortcut("request_for_access"))
+
+    sent = client.views_update if view_known else client.views_open
+    view = sent.call_args.kwargs["view"].to_dict()
+    assert view["private_metadata"] == MANAGEMENT
+    (account_block,) = [b for b in view["blocks"] if b.get("block_id") == "select_account"]
+    assert {o["value"] for o in account_block["element"]["options"]} == {MANAGEMENT, MEMBER}

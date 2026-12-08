@@ -7,7 +7,7 @@ Approval rules come from two inputs: `config` for account and permission-set req
 Each statement says what can be requested, who approves it, and optionally who may request it.
 
 - **ResourceType**: required. Use `"Account"`; it is the only type the Elevator acts on.
-- **Resource**: an account ID or a list of them. `"*"` matches every account. An elevator in a delegated administrator account leaves out the management account, even when a statement names it ([Deployment](deployment.md#sso-delegation)).
+- **Resource**: an account ID or a list of them. `"*"` matches every account. An elevator in a delegated administrator account refuses requests for the management account, even when a statement names it ([Deployment](deployment.md#sso-delegation)).
 - **PermissionSet**: a permission-set name or a list of them. `"*"` matches every permission set.
 - **Approvers**: an email or a list of emails.
 - **AllowSelfApproval**: `true` lets a requester who is in this statement's `Approvers` get access without anyone approving. `false` is an explicit deny (see below). Unset by default.

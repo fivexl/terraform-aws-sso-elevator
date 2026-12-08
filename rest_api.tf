@@ -2,6 +2,11 @@
 # enable_access_requester_cli is true, POST /access-requester-cli (CLI). REST rather than HTTP
 # API because only REST APIs support resource policies, request validation and WAF.
 
+# Organizations permissions the principal running Terraform needs: docs/cli.md "Requirements".
+data "aws_organizations_organization" "current" {
+  count = var.enable_access_requester_cli ? 1 : 0
+}
+
 resource "aws_api_gateway_rest_api" "requester" {
   name        = var.api_gateway_name
   description = "SSO Elevator access-requester: Slack and CLI routes"
@@ -43,7 +48,7 @@ locals {
         Resource  = local.cli_method_arn
         Condition = {
           StringEquals = {
-            "aws:PrincipalOrgID" = data.aws_organizations_organization.current.id
+            "aws:PrincipalOrgID" = data.aws_organizations_organization.current[0].id
           }
         }
       }] : []

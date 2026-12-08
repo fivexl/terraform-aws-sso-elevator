@@ -2,7 +2,7 @@
 
 People can also submit access requests from the command line, without Slack, with the `elevator` CLI. It posts to `POST /access-requester-cli`, signed with the caller's own AWS credentials, and the request goes through the same approval rules and audit log as a Slack request. This page is the operator side; for install and usage, see [`cmd/elevator/README.md`](../cmd/elevator/README.md).
 
-The route is on by default (`enable_access_requester_cli = true`). Set it to `false` if you only use Slack: the route and its Lambda permission are then not created, and the Lambda rejects CLI requests. When you turn an existing route off, the stage keeps serving it (API Gateway answers `500`) until you run `terraform apply -replace=module.<name>.aws_api_gateway_deployment.requester`.
+The route is on by default (`enable_access_requester_cli = true`). Set it to `false` if you only use Slack: the route, its Lambda permission and the Organizations lookup are then not created, and the Lambda rejects CLI requests. When you turn an existing route off, the stage keeps serving it (API Gateway answers `500`) until you run `terraform apply -replace=module.<name>.aws_api_gateway_deployment.requester`.
 
 Give users these module outputs:
 
@@ -12,7 +12,7 @@ Give users these module outputs:
 
 ## Requirements
 
-- The deployment account must belong to an AWS Organization: the module reads the management account from it (see [Deployment](deployment.md#sso-delegation)), and the API's resource policy is built from the organization id. To read the organization, the principal running Terraform needs `organizations:DescribeOrganization` for the `aws_organizations_organization` data source. That data source also calls `organizations:ListAccounts`, and outside the management account it ignores an access denied there. Where `ListAccounts` succeeds (the management account or a delegated administrator), it also needs `organizations:ListRoots` and `organizations:ListAWSServiceAccessForOrganization`.
+- The deployment account must belong to an AWS Organization: the API's resource policy is built from the organization id. To read the organization, the principal running Terraform needs `organizations:DescribeOrganization` for the `aws_organizations_organization` data source. That data source also calls `organizations:ListAccounts`, and outside the management account it ignores an access denied there. Where `ListAccounts` succeeds (the management account or a delegated administrator), it also needs `organizations:ListRoots` and `organizations:ListAWSServiceAccessForOrganization`.
 - The resource policy (`aws:PrincipalOrgID`) admits callers from any account in the organization, and API Gateway rejects everyone else. Callers in the deployment account need nothing more. Callers in any other account also need `execute-api:Invoke` on the `requester_api_execution_arn_cli` output in their own identity policy (their permission set), as IAM requires for cross-account `AWS_IAM` calls:
 
   ```json
@@ -40,4 +40,4 @@ The Lambda then checks, in `src/cli_auth.py`:
 - the assumed role's name starts with `AWSReservedSSO_`. IAM reserves this prefix in every account: `aws iam create-role --role-name AWSReservedSSO_ForgeTest_0000000000000000 ...` with administrator permissions fails with `InvalidInput: The role name 'AWSReservedSSO_ForgeTest_0000000000000000' is reserved for AWS use`. So the name proves the session comes from IAM Identity Center;
 - the session name matches a real Identity Store user, as above.
 
-An old CLI without a proof gets `400` asking to upgrade, an invalid proof gets the generic `403`, and a transient error from STS, Organizations or the Identity Store gets `503`. A proof can be replayed for about 90 seconds, re-submitting the identical request; see [accepted risks](accepted-risks.md#a-cli-proof-can-be-replayed-for-about-90-seconds).
+A request for the management account, from an elevator in a delegated administrator account, gets `400` with `management_account_request_hint` (see [Deployment](deployment.md#sso-delegation)). An old CLI without a proof gets `400` asking to upgrade, an invalid proof gets the generic `403`, and a transient error from STS, Organizations or the Identity Store gets `503`. A proof can be replayed for about 90 seconds, re-submitting the identical request; see [accepted risks](accepted-risks.md#a-cli-proof-can-be-replayed-for-about-90-seconds).

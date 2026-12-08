@@ -9,10 +9,6 @@ locals {
   sso_instance_arn     = var.sso_instance_arn == "" ? data.aws_ssoadmin_instances.all[0].arns[0] : var.sso_instance_arn
   identity_store_id    = var.sso_instance_arn == "" ? data.aws_ssoadmin_instances.all[0].identity_store_ids[0] : var.identity_store_id
 
-  # A delegated administrator cannot manage access to the management account, so the Lambdas leave it
-  # out of every account list (docs/deployment.md). "" when the module runs in the management account.
-  excluded_management_account_id = data.aws_organizations_organization.current.master_account_id == data.aws_caller_identity.current.account_id ? "" : data.aws_organizations_organization.current.master_account_id
-
   # In case of default value for var.s3_bucket_name_for_audit_entry, we append a random string to the bucket name to make it unique.
   # In case of non-default value for var.s3_bucket_name_for_audit_entry, we use the value as is and expect the name is unique.
   # In case of var.s3_name_of_the_existing_bucket, we skip creating a new bucket and use the existing one.

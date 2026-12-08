@@ -189,9 +189,11 @@ class Config(BaseSettings):
 
     sso_instance_arn: str
 
-    # The management account when Elevator runs in a delegated administrator account, which cannot
-    # manage access there, so account lists leave it out. "" when Elevator runs in the management account.
-    excluded_management_account_id: str = ""
+    # The account Elevator runs in. When it differs from the management account, Elevator runs in a
+    # delegated administrator account and cannot grant access to the management account (organizations.py).
+    deployment_account_id: str = ""
+    # Shown when someone requests the management account from a delegated deployment. Only the requester sets it.
+    management_account_request_hint: str = ""
 
     # Id of the REST API: the audience a CLI identity proof must name (cli_proof). "" means the CLI
     # route is disabled and main.py rejects every CLI event. Public, not a secret.
