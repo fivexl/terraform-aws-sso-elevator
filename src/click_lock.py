@@ -20,8 +20,8 @@ CLAIMED, GRANTING, DONE = "claimed", "granting", "done"
 TTL_SECONDS = 7 * 24 * 3600
 # A run ends within the Lambda timeout, so a claim older than that plus this margin has a dead owner.
 STALE_MARGIN_SECONDS = 60
-# Above Lambda's 240 s maximum event age: an Approve still queued behind a Discard whose done write
-# failed is dropped before that Discard's claim turns stale.
+# Above Lambda's 240 s maximum event age, so a claim outlasts most queued clicks. An Approve that starts
+# late and spends its lookups can still take a dead Discard's claim over; claim()'s card check stops it.
 MIN_STALE_SECONDS = 300
 
 CLAIMABLE = "attribute_not_exists(pk) OR (#phase = :claimed AND #taken_at < :stale)"

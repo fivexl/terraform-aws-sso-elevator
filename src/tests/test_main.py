@@ -1343,10 +1343,15 @@ def _request(main_module, **overrides):  # noqa: ANN001, ANN202, ANN003
     return main_module.slack_helpers.RequestForAccess(**(fields | overrides))
 
 
+# The clicked request message as Slack has it, still pending; a click that holds the request reads it.
+PENDING_CARD = {"messages": [{"ts": "12345.6789", "blocks": [{"block_id": "buttons", "type": "actions", "elements": []}]}]}
+
+
 def _slack_client() -> MagicMock:
     client = MagicMock()
     client.chat_postMessage.return_value = {"ts": "123.456"}
     client.conversations_members.return_value = MagicMock(data={"members": []})
+    client.conversations_history.return_value = PENDING_CARD
     return client
 
 

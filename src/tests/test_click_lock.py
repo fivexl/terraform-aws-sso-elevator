@@ -13,6 +13,12 @@ from .fake_dynamodb import FakeTable
 KEY = "request#C1#1.5"
 
 
+def _card(buttons: bool) -> dict:
+    """conversations_history's answer for the request message, pending or past its buttons."""
+    blocks = [{"block_id": "header", "type": "section"}] + ([{"block_id": "buttons", "type": "actions"}] if buttons else [])
+    return {"messages": [{"ts": "1.5", "blocks": blocks}]}
+
+
 @pytest.fixture
 def lock_module():
     sys.modules.pop("click_lock", None)
@@ -56,8 +62,7 @@ def test_a_stale_claim_is_taken_over(lock_module):
 
 
 def test_a_claim_is_never_stale_before_queued_clicks_expire(lock_module):
-    """Lambda drops an event after 240 s, so an Approve queued behind a Discard whose done write
-    failed cannot take that Discard's claim over, however short the Lambda timeout."""
+    """A claim stays live past Lambda's 240 s maximum event age, however short the Lambda timeout."""
     lock_module.Lock("C1", "1.5").claim()
     short = lock_module.config.get_config().model_copy(update={"lambda_timeout": 120})
     with patch.object(lock_module.config, "get_config", return_value=short):
@@ -190,6 +195,7 @@ def test_the_fake_table_rejects_what_dynamodb_rejects(names, values):
 
 def test_claim_tells_the_loser_it_was_already_decided(lock_module):
     client = MagicMock()
+    client.conversations_history.return_value = _card(buttons=True)
     assert lock_module.claim(client, "C1", "1.5", "U_A") is not None
     assert lock_module.claim(client, "C1", "1.5", "U_B") is None
     client.chat_postMessage.assert_called_once_with(
@@ -214,3 +220,15 @@ def test_claim_gives_the_request_back_when_the_card_cannot_be_read(lock_module):
     assert lock_module.claim(client, "C1", "1.5", "U_A") is None
     assert lock_module.dynamodb.items == {}
     client.chat_postEphemeral.assert_called_once_with(channel="C1", user="U_A", text=lock_module.lazy_runner.CLICK_FAILED)
+
+
+def test_claim_refuses_a_request_whose_buttons_are_gone(lock_module):
+    """Say the revoker expired the request, which takes no lock: the winner closes the lock and grants nothing."""
+    client = MagicMock()
+    client.conversations_history.return_value = _card(buttons=False)
+    assert lock_module.claim(client, "C1", "1.5", "U_A") is None
+    assert lock_module.dynamodb.items[KEY]["phase"]["S"] == "done"
+    client.chat_postMessage.assert_called_once_with(
+        channel="C1", thread_ts="1.5", text=lock_module.slack_helpers.already_decided_reply("U_A")
+    )
+    client.chat_postEphemeral.assert_not_called()

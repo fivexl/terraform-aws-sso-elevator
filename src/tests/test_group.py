@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
 
 import pytest
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError, EndpointConnectionError
 
 import access_control
 import entities
@@ -32,6 +32,10 @@ def slack_client():
     client = MagicMock()
     client.chat_postMessage.return_value = {"ts": "1234567890.123456"}
     client.conversations_members.return_value = MagicMock(data={"members": [REQUESTER.id]})
+    # The clicked request message as Slack has it, still pending; a click that holds the request reads it.
+    client.conversations_history.return_value = {
+        "messages": [{"ts": "1234567890.123456", "blocks": [{"block_id": "buttons", "type": "actions", "elements": []}]}]
+    }
     return client
 
 
@@ -354,32 +358,34 @@ def test_group_approve_racing_approve_grants_once(group_module, slack_client, lo
     assert [i["phase"]["S"] for i in lock_table.items.values()] == ["done"]
 
 
-@pytest.mark.usefixtures("lock_table")
-def test_group_discard_while_approve_grants_is_refused(group_module, slack_client):
+def test_group_discard_while_approve_grants_is_refused(group_module, slack_client, lock_table):
     _race(group_module, slack_client, APPROVE, DISCARD, "granting")
 
     assert slack_client.chat_update.call_args.kwargs["text"].startswith(":white_check_mark: *Approved")
     assert not any((c.kwargs.get("text") or "").startswith(":wastebasket:") for c in slack_client.chat_update.call_args_list)
+    assert group_module.slack_helpers.already_decided_reply(APPROVER_1.id) in _thread_replies(slack_client)
+    assert [i["phase"]["S"] for i in lock_table.items.values()] == ["done"]
 
 
-@pytest.mark.usefixtures("lock_table")
-def test_group_approve_while_discard_runs_is_refused(group_module, slack_client):
+def test_group_approve_while_discard_runs_is_refused(group_module, slack_client, lock_table):
     _, approve_exec = _race(group_module, slack_client, DISCARD, APPROVE, "claimed")
 
     approve_exec.assert_not_called()
     assert slack_client.chat_update.call_count == 1
     assert slack_client.chat_update.call_args.kwargs["text"].startswith(":wastebasket: *Discarded")
     assert _thread_replies(slack_client) == [group_module.slack_helpers.already_decided_reply(APPROVER_1.id)]
+    assert [i["phase"]["S"] for i in lock_table.items.values()] == ["done"]
 
 
-@pytest.mark.usefixtures("lock_table")
-def test_group_approve_queued_after_a_discard_is_refused(group_module, slack_client):
+def test_group_approve_queued_after_a_discard_is_refused(group_module, slack_client, lock_table):
     _click(group_module, slack_client, _payload(group_module, DISCARD))
 
     mock_exec = _click(group_module, slack_client, _payload(group_module))
 
     mock_exec.assert_not_called()
-    assert slack_client.chat_update.call_count == 1
+    assert slack_client.chat_update.call_count == 1  # Discarded only
+    assert _thread_replies(slack_client) == [group_module.slack_helpers.already_decided_reply(APPROVER_1.id)]
+    assert [i["phase"]["S"] for i in lock_table.items.values()] == ["done"]
 
 
 def test_group_discard_that_fails_to_show_releases_the_request(group_module, slack_client, lock_table):
@@ -416,6 +422,14 @@ def test_group_click_failing_before_granting_releases_the_request(group_module, 
     _click(group_module, slack_client, _payload(group_module), execute=_user_not_found, granting=False)
 
     assert slack_client.chat_update.call_args.kwargs["text"].startswith(":x: *Failed · group TestGroup")
+    assert lock_table.items == {}
+
+
+def test_group_click_failing_to_show_processing_releases_the_request(group_module, slack_client, lock_table):
+    with patch.object(group_module.slack_helpers, "update_request_message", side_effect=RuntimeError("boom")):
+        mock_exec = _click(group_module, slack_client, _payload(group_module))
+
+    mock_exec.assert_not_called()
     assert lock_table.items == {}
 
 
@@ -525,11 +539,16 @@ def test_group_button_click_not_permitted_writes_no_audit_entry(group_module, sl
     mock_log_operation.assert_not_called()
 
 
+def _card_shows(group_module, client, state) -> None:  # noqa: ANN001
+    """The request message as Slack now has it, which a click reads once it holds the request."""
+    sh = group_module.slack_helpers
+    _, blocks = sh.build_request_message(sh.RequestCard.for_request(_payload(group_module).request), state)
+    client.conversations_history.return_value = {"messages": [{"ts": "1234567890.123456", "blocks": blocks}]}
+
+
 def test_group_click_on_an_expired_request_grants_nothing(group_module, slack_client, lock_table):
     sh = group_module.slack_helpers
-    request = _payload(group_module).request
-    _, blocks = sh.build_request_message(sh.RequestCard.for_request(request), sh.RequestState.expired(timedelta(hours=1)))
-    slack_client.conversations_history.return_value = {"messages": [{"ts": "1234567890.123456", "blocks": blocks}]}
+    _card_shows(group_module, slack_client, sh.RequestState.expired(timedelta(hours=1)))
 
     _click(group_module, slack_client, _payload(group_module)).assert_not_called()
 
@@ -549,5 +568,31 @@ def test_group_click_holds_the_request_until_its_failure_is_shown(group_module, 
     _click(group_module, slack_client, _payload(group_module), execute=_user_not_found, granting=False)
 
     seconds[0].assert_not_called()
-    assert _thread_replies(slack_client)[0] == group_module.slack_helpers.already_decided_reply(APPROVER_1.id)
+    assert _thread_replies(slack_client) == [
+        group_module.slack_helpers.already_decided_reply(APPROVER_1.id),
+        "Granting access failed: user not found",
+    ]
     assert lock_table.items == {}
+
+
+def test_group_click_taking_over_a_discard_whose_done_writes_failed_grants_nothing(group_module, slack_client, lock_table):
+    """The Discard showed Discarded but left its claim behind; a slow Approve takes it over once stale."""
+
+    def _updates_fail(operation: str, _key: str) -> None:
+        if operation == "UpdateItem":
+            raise EndpointConnectionError(endpoint_url="https://dynamodb")
+
+    lock_table.before_write = _updates_fail
+    _click(group_module, slack_client, _payload(group_module, DISCARD))
+    lock_table.before_write = None
+    (discard,) = lock_table.items.values()
+    assert discard["phase"]["S"] == "claimed"
+    discard["taken_at"] = {"N": str(int(discard["taken_at"]["N"]) - 10_000)}
+    _card_shows(group_module, slack_client, group_module.slack_helpers.RequestState.discarded(APPROVER_1.id))
+
+    _click(group_module, slack_client, _payload(group_module)).assert_not_called()
+
+    assert _thread_replies(slack_client) == [group_module.slack_helpers.already_decided_reply(APPROVER_1.id)]
+    (approve,) = lock_table.items.values()
+    assert approve["owner"] != discard["owner"]  # taken over, then closed
+    assert approve["phase"]["S"] == "done"
