@@ -48,7 +48,16 @@ Pre-built images exist in these 17 regions:
 
 In any other region, set `use_pre_created_image = false`, host the images yourself, or [open an issue](https://github.com/fivexl/terraform-aws-sso-elevator/issues) asking for the region.
 
-The pre-built images are built for `x86_64` only. With `lambda_architecture = "arm64"`, build locally or host your own `arm64` images.
+The pre-built images are built for `x86_64` only, and the module rejects `lambda_architecture = "arm64"` with them. For arm64, use one of the other two routes:
+
+- **Built locally.** The module runs its Docker builds with `--platform` set from `lambda_architecture`, so a machine of the other architecture needs emulation (QEMU, or Docker Desktop's built-in support). The same holds for an `x86_64` build on an arm64 machine.
+- **Your own ECR.** From the repository root, build and push the images with the tag names above (the attribute syncer only with attribute sync on):
+
+  ```sh
+  docker buildx build --platform linux/arm64 --provenance=false --push -f src/docker/Dockerfile.requester -t <repo>:requester-<tag> .
+  docker buildx build --platform linux/arm64 --provenance=false --push -f src/docker/Dockerfile.revoker -t <repo>:revoker-<tag> .
+  docker buildx build --platform linux/arm64 --provenance=false --push -f src/docker/Dockerfile.attribute_syncer -t <repo>:attribute-syncer-<tag> .
+  ```
 
 Image tags:
 

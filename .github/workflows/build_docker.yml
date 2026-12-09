@@ -21,6 +21,22 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # Published images are x86_64 only; this guards the arm64 build users run themselves.
+  arm64-build-check:
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build requester image for arm64 and import its native wheel
+        run: |
+          docker build --platform linux/arm64 -f src/docker/Dockerfile.requester -t requester:arm64 .
+          docker run --rm --platform linux/arm64 --entrypoint python requester:arm64 -c "import pydantic_core"
+
   build-and-push:
     runs-on: ubuntu-latest
     # Fork and Dependabot PRs get no Actions secrets, so they could not push anyway.
