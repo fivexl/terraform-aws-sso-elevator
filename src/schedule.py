@@ -251,8 +251,8 @@ def schedule_approver_notification_event(
     channel_id: str,
     time_to_wait: timedelta,
 ) -> scheduler_type_defs.CreateScheduleOutputTypeDef | None:
-    # If the initial wait time is 0, we don't schedule the event
-    if cfg.approver_renotification_initial_wait_time == 0:
+    # Reminders only make sense when approvers were notified in the first place
+    if cfg.approver_renotification_initial_wait_time == 0 or not cfg.mention_approvers:
         logger.info("Approver renotification is disabled, not scheduling approver notification event")
         return
 
