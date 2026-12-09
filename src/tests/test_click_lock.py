@@ -198,10 +198,8 @@ def test_claim_tells_the_loser_it_was_already_decided(lock_module):
     client.conversations_history.return_value = _card(buttons=True)
     assert lock_module.claim(client, "C1", "1.5", "U_A") is not None
     assert lock_module.claim(client, "C1", "1.5", "U_B") is None
-    client.chat_postMessage.assert_called_once_with(
-        channel="C1", thread_ts="1.5", text=lock_module.slack_helpers.already_decided_reply("U_B")
-    )
-    client.chat_postEphemeral.assert_not_called()
+    client.chat_postEphemeral.assert_called_once_with(channel="C1", user="U_B", text=lock_module.slack_helpers.ALREADY_DECIDED_REPLY)
+    client.chat_postMessage.assert_not_called()
 
 
 def test_claim_tells_the_clicker_to_retry_when_dynamodb_fails_and_logs_no_payload(lock_module):
@@ -228,10 +226,34 @@ def test_claim_refuses_a_request_whose_buttons_are_gone(lock_module):
     client.conversations_history.return_value = _card(buttons=False)
     assert lock_module.claim(client, "C1", "1.5", "U_A") is None
     assert lock_module.dynamodb.items[KEY]["phase"]["S"] == "done"
-    client.chat_postMessage.assert_called_once_with(
-        channel="C1", thread_ts="1.5", text=lock_module.slack_helpers.already_decided_reply("U_A")
-    )
-    client.chat_postEphemeral.assert_not_called()
+    client.chat_postEphemeral.assert_called_once_with(channel="C1", user="U_A", text=lock_module.slack_helpers.ALREADY_DECIDED_REPLY)
+    client.chat_postMessage.assert_not_called()
+
+
+def test_already_decided_reply_that_slack_refuses_is_only_logged(lock_module):
+    """Slack refuses an ephemeral to someone outside the channel; nothing is posted publicly instead."""
+    client = MagicMock()
+    client.conversations_history.return_value = _card(buttons=False)
+    client.chat_postEphemeral.side_effect = RuntimeError("user_not_in_channel")
+    with patch.object(lock_module.slack_helpers.logger, "exception") as log:
+        assert lock_module.claim(client, "C1", "1.5", "U_A") is None
+    log.assert_called_once()
+    client.chat_postMessage.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("phase", "decided"),
+    [(None, False), ("claimed", False), ("granting", True), ("done", True)],
+    ids=["missing", "claimed", "granting", "done"],
+)
+def test_is_decided_reads_the_lock_phase_consistently(lock_module, phase, decided):  # noqa: ANN001
+    """A claim can be abandoned and taken again, so only granting and done count as decided."""
+    if phase:
+        lock_module.dynamodb.items[KEY] = {"pk": {"S": KEY}, "phase": {"S": phase}}
+    assert lock_module.is_decided("C1", "1.5") is decided
+    (read,) = lock_module.dynamodb.gets
+    assert read["Key"] == {"pk": {"S": KEY}}
+    assert read["ConsistentRead"] is True
 
 
 def test_claim_gives_the_request_back_when_the_card_is_not_found(lock_module):

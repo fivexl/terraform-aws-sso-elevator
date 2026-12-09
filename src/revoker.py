@@ -13,6 +13,7 @@ from mypy_boto3_sso_admin import SSOAdminClient
 from pydantic import ValidationError
 from slack_sdk.web.slack_response import SlackResponse
 
+import click_lock
 import config
 import entities
 import organizations
@@ -282,8 +283,8 @@ def report_scheduled_revocation(  # noqa: PLR0913
     ended: str,
     untracked: str,
 ) -> None:
-    """Flips the request message to Ended with a thread reply; without one, posts
-    a standalone notice. Never raises: the revocation itself already happened."""
+    """Flips the request message to Ended and tells the requester; when the message can not show Ended,
+    also posts a standalone notice. Never raises: the revocation itself already happened."""
     try:
         if revoke_event.channel_id and revoke_event.message_ts:
             if slack_helpers.end_request_message(
@@ -296,7 +297,7 @@ def report_scheduled_revocation(  # noqa: PLR0913
                 f"Access ended: {ended}",
             ):
                 return
-            logger.warning("Request message not found for a scheduled revocation", extra={"revoke_event": revoke_event})
+            logger.warning("Request message could not show a scheduled revocation", extra={"revoke_event": revoke_event})
     except Exception as e:
         logger.exception(f"Failed to show a scheduled revocation on its request message: {e}")
     if not cfg.post_update_to_slack:
@@ -765,12 +766,22 @@ def _log_expired_request(
 def handle_approvers_renotification_event(
     event: ApproverNotificationEvent, slack_client: slack_sdk.WebClient, scheduler_client: EventBridgeSchedulerClient
 ) -> None:
+    # Read before the schedule goes, so a failed read is retried. A card whose update failed after a
+    # decision still shows its buttons; the lock says the request is no longer awaiting approval.
+    try:
+        decided = click_lock.is_decided(event.channel_id, event.time_stamp)
+    except Exception as e:
+        logger.exception(f"Failed to read the click lock of a request: {e}", extra={"event": event})
+        raise
+    schedule.delete_schedule(scheduler_client, event.schedule_name)
+    if decided:
+        logger.info("The request was decided, no reminder", extra={"event": event})
+        return
     message = slack_helpers.get_message_from_timestamp(
         channel_id=event.channel_id,
         message_ts=event.time_stamp,
         slack_client=slack_client,
     )
-    schedule.delete_schedule(scheduler_client, event.schedule_name)
     if message is None:
         logger.warning("Message not found", extra={"event": event})
         return

@@ -430,7 +430,7 @@ class RequestState(BaseModel):
     def unconfirmed(cls, decided_by: str, ends_at: datetime.datetime) -> "RequestState":
         status = (
             f"{decided_by} · could not confirm the grant; any access will be revoked at {slack_time(ends_at)} "
-            "or sooner by an earlier revoke · details in thread"
+            "or sooner by an earlier revoke · requester notified"
         )
         return cls(icon=":warning:", word="Unconfirmed", status=status)
 
@@ -483,14 +483,39 @@ def should_dm(client: WebClient, requester_slack_id: str) -> bool:
 
 
 def send_dm(client: WebClient, user_slack_id: str, text: str) -> None:
-    """Best-effort: a failed DM is logged, not raised."""
+    """A DM to a requester outside the channel (should_dm). Best-effort: a failed DM is logged, not raised."""
+    _post_dm(client, user_slack_id, f"{text}\nYou are receiving this in a DM because you are not a member of <#{cfg.slack_channel_id}>.")
+
+
+def _post_dm(client: WebClient, user_slack_id: str, text: str) -> bool:
+    """Best-effort: a failed DM is logged, not raised. Returns whether Slack accepted it."""
     try:
-        client.chat_postMessage(
-            channel=user_slack_id,
-            text=f"{text}\nYou are receiving this in a DM because you are not a member of <#{cfg.slack_channel_id}>.",
-        )
+        client.chat_postMessage(channel=user_slack_id, text=text)
+        return True
     except Exception as e:
         logger.exception(f"Failed to DM {user_slack_id}: {e}")
+        return False
+
+
+def notify_requester(client: WebClient, channel_id: str, ts: str, requester_slack_id: str, text: str) -> None:
+    """Grant and end outcomes go to the requester by DM, whatever their channel membership: a thread reply would
+    notify every approver following the thread. Falls back to a thread reply when the DM fails."""
+    try:
+        dm = f"{text}\n<{client.chat_getPermalink(channel=channel_id, message_ts=ts)['permalink']}|View request>"
+    except Exception as e:
+        logger.exception(f"Failed to get the permalink of request message {ts}, sending the DM without it: {e}")
+        dm = text
+    if not _post_dm(client, requester_slack_id, dm):
+        post_thread_reply(client, channel_id, ts, f"<@{requester_slack_id}> {text}")
+
+
+def post_ephemeral(client: WebClient, channel_id: str, user_slack_id: str, text: str) -> None:
+    """A reply only the clicker sees, so the thread's followers are not notified. Best-effort with no public
+    fallback: Slack refuses it for a non-member, and a failure is logged, not raised."""
+    try:
+        client.chat_postEphemeral(channel=channel_id, user=user_slack_id, text=text)
+    except Exception as e:
+        logger.exception(f"Failed to post an ephemeral message to {user_slack_id}: {e}")
 
 
 class IntakeOutcome(BaseModel):
@@ -535,6 +560,13 @@ def intake_outcome(client: WebClient, decision: access_control.AccessRequestDeci
     raise ValueError(f"Unhandled decision reason: {decision.reason}")
 
 
+def post_intake_outcome(client: WebClient, outcome: IntakeOutcome, ts: str, requester_slack_id: str, dm_requester: bool) -> None:
+    if outcome.thread_reply:
+        post_thread_reply(client, cfg.slack_channel_id, ts, outcome.thread_reply)
+    if outcome.dm and dm_requester:
+        send_dm(client, requester_slack_id, outcome.dm)
+
+
 def report_grant_outcome(  # noqa: PLR0913
     client: WebClient,
     channel_id: str,
@@ -546,8 +578,8 @@ def report_grant_outcome(  # noqa: PLR0913
     error: Exception | None,
     dm_requester: bool,
 ) -> None:
-    """Shows how a grant ended on its request message, in the thread and by DM: result when it ended, else
-    error. Raises ShownOnRequest for a failed grant once the request shows it."""
+    """Shows how a grant ended on its request message and to the requester: result when it ended, else error.
+    Only a failure goes in the thread. Raises ShownOnRequest for a failed grant once the request shows it."""
     requester = card.requester_slack_id
     if result is not None:
         ends_at = slack_time(result.ends_at)
@@ -568,9 +600,7 @@ def report_grant_outcome(  # noqa: PLR0913
                 text += ", but " + "; ".join(result.warnings)
         update_request_message(client, channel_id, ts, card, state)
         # Sent even when the update failed, so a stale card is never the only signal.
-        post_thread_reply(client, channel_id, ts, f"<@{requester}> {text}")
-        if dm_requester:
-            send_dm(client, requester, f"{card.subject}: {text}")
+        notify_requester(client, channel_id, ts, requester, f"{card.subject}: {text}")
         mark_requests_extended(client, result.replaced, card.subject, channel_id, ts)
         return
     assert error is not None
@@ -584,8 +614,8 @@ def report_grant_outcome(  # noqa: PLR0913
     raise error
 
 
-def already_decided_reply(approver_slack_id: str) -> str:
-    return f"<@{approver_slack_id}> this request was already decided, see its status above."
+ALREADY_DECIDED_REPLY = "This request was already decided, see its status above."
+CANNOT_APPROVE_REPLY = "You can not approve this request"
 
 
 def shows_decision(message: dict) -> bool:
@@ -599,7 +629,7 @@ def discard_request(  # noqa: PLR0913
     """Tells the requester only once the request shows Discarded; else its buttons are still live.
     Returns whether the request now shows Discarded."""
     if not update_request_message(client, channel_id, ts, card, RequestState.discarded(approver_slack_id)):
-        post_thread_reply(client, channel_id, ts, f"<@{approver_slack_id}> the discard did not go through, please try again.")
+        post_ephemeral(client, channel_id, approver_slack_id, "The discard did not go through, please try again.")
         return False
     if dm_requester:
         send_dm(client, requester_slack_id, f"Your request was discarded by <@{approver_slack_id}>.")
@@ -626,18 +656,23 @@ def mark_requests_extended(client: WebClient, replaced: list, subject: str, chan
 
 
 def end_request_message(  # noqa: PLR0913
-    client: WebClient, channel_id: str, message_ts: str, subject: str, requester_slack_id: str, approver_slack_id: str, reply: str
+    client: WebClient, channel_id: str, message_ts: str, subject: str, requester_slack_id: str, approver_slack_id: str, text: str
 ) -> bool:
-    """Revocation: flip the request to Ended and say so in its thread. False when the message is gone."""
-    message = get_message_from_timestamp(channel_id, message_ts, client)
-    if message is None:
-        return False
-    card = RequestCard.from_message(message, subject, requester_slack_id)
-    state = RequestState.ended(approved_by(approver_slack_id), datetime.datetime.now(timezone.utc))
-    text, blocks = build_request_message(card, state)
-    client.chat_update(channel=channel_id, ts=message_ts, blocks=blocks, text=text)
-    post_thread_reply(client, channel_id, message_ts, reply)
-    return True
+    """Revocation: flip the request to Ended and tell the requester, who is told even when the message is gone
+    or its update fails. Returns whether the request now shows Ended. Never raises."""
+    shown = False
+    try:
+        message = get_message_from_timestamp(channel_id, message_ts, client)
+        if message is None:
+            logger.warning(f"Request message {message_ts} not found, so it can not show Ended")
+        else:
+            card = RequestCard.from_message(message, subject, requester_slack_id)
+            state = RequestState.ended(approved_by(approver_slack_id), datetime.datetime.now(timezone.utc))
+            shown = update_request_message(client, channel_id, message_ts, card, state)
+    except Exception as e:
+        logger.exception(f"Failed to show Ended on request message {message_ts}: {e}")
+    notify_requester(client, channel_id, message_ts, requester_slack_id, text)
+    return shown
 
 
 def card_shows_access(message: dict) -> bool:
@@ -929,3 +964,21 @@ class ButtonClickedPayload(BaseModel):
             "message": values["message"],
             "request": json.loads(jp.search("actions[0].value", values)),
         }
+
+
+def get_clicker(client: WebClient, payload: ButtonClickedPayload) -> Optional[entities.slack.User]:
+    """The approver who clicked, or None after telling them privately that they could not be looked up,
+    as when they are in another Slack workspace."""
+    try:
+        return get_user(client, id=payload.approver_slack_id)
+    except Exception as e:
+        logger.exception(f"Failed to get approver user info: {e}")
+        post_ephemeral(
+            client,
+            payload.channel_id,
+            payload.approver_slack_id,
+            "Unable to process this approval - approver information could not be retrieved.\n"
+            f"This may happen if the approver <@{payload.approver_slack_id}> is from a different Slack workspace.\n"
+            "Please check the module configuration.",
+        )
+        return None

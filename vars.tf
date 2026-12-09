@@ -357,8 +357,9 @@ variable "send_dm_if_user_not_in_channel" {
   type        = bool
   default     = true
   description = <<EOT
-If the user is not in the SSO Elevator channel, Elevator will send them a direct message with the request status 
-(waiting for approval, declined, approved, etc.) and the result of the request.
+If the user is not in the SSO Elevator channel, Elevator will send them a direct message with the request status
+(waiting for approval, discarded, failed, etc.).
+Granted and ended access is always sent to the requester by direct message, whatever this setting.
 Using this feature requires the following Slack app permissions: "channels:read", "groups:read", and "im:write". 
 Please ensure these permissions are enabled in the Slack app configuration.
 EOT

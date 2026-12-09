@@ -148,6 +148,8 @@ When a Slack email's domain differs from the one in IAM Identity Center, `second
 
 ## Direct Messages to Requesters
 
-Some teams keep only approvers in the Elevator channel, so requesters never see what happened to their request. With `send_dm_if_user_not_in_channel = true` (the default), the Elevator sends the request status and result as a direct message to a requester who is not in the channel.
+Granted and ended access always go to the requester as a direct message, whatever this setting, so the request's thread stays quiet for approvers ([Slack notifications](architecture.md#slack-notifications)). These DMs need only `chat:write`.
+
+Some teams keep only approvers in the Elevator channel, so requesters never see what happened to their request. With `send_dm_if_user_not_in_channel = true` (the default), a requester who is not in the channel also gets the other status messages by direct message: waiting for approval, discarded and failed.
 
 This needs the Slack scopes `channels:read`, `groups:read` and `im:write` (in the [manifest](slack.md#create-the-slack-app)). If the membership check fails, the Elevator treats the requester as outside the channel and sends the DM anyway; a failed DM is logged and does not affect the request. Set the variable to `false` if your Slack app lacks those scopes, to stop the failing calls.

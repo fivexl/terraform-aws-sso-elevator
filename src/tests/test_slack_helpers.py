@@ -113,7 +113,7 @@ EXPECTED_STATUS = {
     ),
     "unconfirmed": (
         "Approved by <@U_APPROVER> · could not confirm the grant; any access will be revoked at <!date^1791132600^{time}|16:50 UTC> "
-        "or sooner by an earlier revoke · details in thread"
+        "or sooner by an earlier revoke · requester notified"
     ),
 }
 
@@ -323,8 +323,13 @@ def test_mark_requests_extended_skips_the_newer_requests_own_message(slack_helpe
     assert client.chat_update.call_args.kwargs["text"].startswith(":repeat: *Extended")
 
 
-def _report(sh, card, result, error=None):  # noqa: ANN001, ANN202
-    client = MagicMock()
+PERMALINK = "https://x.slack.com/archives/C1/p15"
+
+
+def _report(sh, card, result, error=None, client=None, dm_requester=True):  # noqa: ANN001, ANN202, PLR0913
+    if client is None:
+        client = MagicMock()
+        client.chat_getPermalink.return_value = {"permalink": PERMALINK}
     with patch.object(sh, "mark_requests_extended") as mock_extended:
         sh.report_grant_outcome(
             client,
@@ -335,13 +340,26 @@ def _report(sh, card, result, error=None):  # noqa: ANN001, ANN202
             auto=False,
             result=result,
             error=error,
-            dm_requester=True,
+            dm_requester=dm_requester,
         )
     return client, mock_extended
 
 
-def test_report_grant_outcome_shows_an_audit_write_failure_as_approved_with_a_thread_warning(slack_helpers_module):
-    """#238: the access is live and scheduled, so only the thread flags the missing audit record."""
+def _thread_posts(client) -> list[dict]:  # noqa: ANN001
+    return [c.kwargs for c in client.chat_postMessage.call_args_list if "thread_ts" in c.kwargs]
+
+
+def _failing_dms(**kwargs) -> None:  # noqa: ANN003
+    if "thread_ts" not in kwargs:
+        raise RuntimeError("user_disabled")
+
+
+GRANTED = "ReadOnly → aft #222222222222: access granted, ends at <!date^1791132600^{time}|16:50 UTC>"
+
+
+def test_report_grant_outcome_shows_an_audit_write_failure_as_approved_with_a_dm_warning(slack_helpers_module):
+    """#238: the access is live and scheduled, so only the requester's DM flags the missing audit record. #279: the
+    thread stays quiet, and the DM goes out whatever the channel membership, without the "not a member" note."""
     sh = slack_helpers_module
     card = sh.RequestCard.for_request(_account_request(sh))
     old_event = object()
@@ -350,15 +368,54 @@ def test_report_grant_outcome_shows_an_audit_write_failure_as_approved_with_a_th
     client, mock_extended = _report(sh, card, result)
 
     assert client.chat_update.call_args.kwargs["text"].startswith(":white_check_mark: *Approved")
-    thread, dm = (c.kwargs for c in client.chat_postMessage.call_args_list)
-    assert thread["thread_ts"] == "1.5"
-    assert (
-        thread["text"]
-        == "<@U_REQ> access granted, ends at <!date^1791132600^{time}|16:50 UTC>, but the audit record could not be written: s3 down"
-    )
-    assert dm["channel"] == "U_REQ"
-    assert dm["text"].startswith("ReadOnly → aft #222222222222: access granted, ends at ")
+    (dm,) = (c.kwargs for c in client.chat_postMessage.call_args_list)
+    assert dm == {"channel": "U_REQ", "text": f"{GRANTED}, but the audit record could not be written: s3 down\n<{PERMALINK}|View request>"}
+    client.chat_getPermalink.assert_called_once_with(channel="C1", message_ts="1.5")
     mock_extended.assert_called_once_with(client, [old_event], card.subject, "C1", "1.5")
+
+
+def test_report_grant_outcome_dms_a_grant_even_when_status_dms_are_off(slack_helpers_module):
+    sh = slack_helpers_module
+    card = sh.RequestCard.for_request(_account_request(sh))
+
+    client, _ = _report(sh, card, sh.access_control.GrantResult(ends_at=ENDS), dm_requester=False)
+
+    assert [c.kwargs["channel"] for c in client.chat_postMessage.call_args_list] == ["U_REQ"]
+
+
+def test_report_grant_outcome_falls_back_to_a_thread_reply_when_the_dm_fails(slack_helpers_module):
+    sh = slack_helpers_module
+    card = sh.RequestCard.for_request(_account_request(sh))
+    client = MagicMock()
+    client.chat_postMessage.side_effect = _failing_dms
+
+    _report(sh, card, sh.access_control.GrantResult(ends_at=ENDS), client=client)
+
+    assert _thread_posts(client) == [{"channel": "C1", "thread_ts": "1.5", "text": f"<@U_REQ> {GRANTED}"}]
+
+
+def test_report_grant_outcome_sends_the_dm_without_a_link_when_the_permalink_fails(slack_helpers_module):
+    """A missing link is no reason for the thread fallback."""
+    sh = slack_helpers_module
+    card = sh.RequestCard.for_request(_account_request(sh))
+    client = MagicMock()
+    client.chat_getPermalink.side_effect = RuntimeError("ratelimited")
+
+    _report(sh, card, sh.access_control.GrantResult(ends_at=ENDS), client=client)
+
+    assert [c.kwargs for c in client.chat_postMessage.call_args_list] == [{"channel": "U_REQ", "text": GRANTED}]
+
+
+def test_report_grant_outcome_keeps_a_failed_grant_in_the_thread(slack_helpers_module):
+    sh = slack_helpers_module
+    card = sh.RequestCard.for_request(_account_request(sh))
+    client = MagicMock()
+
+    with pytest.raises(sh.ShownOnRequest):
+        _report(sh, card, None, error=RuntimeError("boom"), client=client)
+
+    assert _thread_posts(client) == [{"channel": "C1", "thread_ts": "1.5", "text": "Granting access failed: boom"}]
+    assert any(c.kwargs["channel"] == "U_REQ" for c in client.chat_postMessage.call_args_list)
 
 
 def test_report_grant_outcome_shows_provisioning_as_granted_with_the_revoke_time(slack_helpers_module):
@@ -368,8 +425,9 @@ def test_report_grant_outcome_shows_provisioning_as_granted_with_the_revoke_time
     client, _ = _report(sh, card, sh.access_control.GrantResult(ends_at=ENDS, provisioning=True))
 
     assert client.chat_update.call_args.kwargs["text"].startswith(":hourglass_flowing_sand: *Granted")
-    thread = client.chat_postMessage.call_args_list[0].kwargs
-    assert "Identity Center is still provisioning it, and it will be revoked at <!date^1791132600" in thread["text"]
+    (dm,) = (c.kwargs for c in client.chat_postMessage.call_args_list)
+    assert dm["channel"] == "U_REQ"
+    assert "Identity Center is still provisioning it, and it will be revoked at <!date^1791132600" in dm["text"]
 
 
 def test_report_grant_outcome_says_an_earlier_revoke_remains_when_the_outcome_is_unknown(slack_helpers_module):
@@ -379,9 +437,10 @@ def test_report_grant_outcome_says_an_earlier_revoke_remains_when_the_outcome_is
     client, mock_extended = _report(sh, card, sh.access_control.GrantResult(ends_at=ENDS, unconfirmed="Read timeout"))
 
     assert client.chat_update.call_args.kwargs["text"].startswith(":warning: *Unconfirmed")
-    thread = client.chat_postMessage.call_args_list[0].kwargs["text"]
-    assert "could not confirm whether access was granted: Read timeout" in thread
-    assert "an earlier revoke of the same access stays scheduled, so access may end sooner" in thread
+    (dm,) = (c.kwargs for c in client.chat_postMessage.call_args_list)
+    assert dm["channel"] == "U_REQ"
+    assert "could not confirm whether access was granted: Read timeout" in dm["text"]
+    assert "an earlier revoke of the same access stays scheduled, so access may end sooner" in dm["text"]
     mock_extended.assert_called_once_with(client, [], card.subject, "C1", "1.5")
 
 

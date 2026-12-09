@@ -397,3 +397,14 @@ def test_get_slack_secret_raises_when_not_degrading(monkeypatch, parameter_name,
 
     with pytest.raises(RuntimeError, match=message):
         config.get_slack_secret(make_ssm_client(), config.SLACK_SIGNING_SECRET_PARAMETER_ENV, degrade_on_failure=False)
+
+
+def test_config_reads_the_requester_table_name_from_the_environment(monkeypatch):
+    """The revoker gets REQUESTER_TABLE_NAME too: its approver reminders read the click lock (#279)."""
+    for name in list(os.environ):
+        monkeypatch.delenv(name)
+    for name, value in valid_config_dict().items():
+        monkeypatch.setenv(name, str(value))
+    monkeypatch.setenv("REQUESTER_TABLE_NAME", "sso-elevator-requester")
+
+    assert config.Config().requester_table_name == "sso-elevator-requester"  # type: ignore[call-arg]

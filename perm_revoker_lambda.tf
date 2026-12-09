@@ -60,6 +60,7 @@ module "access_revoker" {
     REVOKER_FUNCTION_NAME                       = var.revoker_lambda_name
     REQUESTER_FUNCTION_NAME                     = var.requester_lambda_name
     REQUESTER_ALIAS_NAME                        = local.requester_alias_name
+    REQUESTER_TABLE_NAME                        = aws_dynamodb_table.requester.name
     S3_BUCKET_FOR_AUDIT_ENTRY_NAME              = local.s3_bucket_name
     S3_BUCKET_PREFIX_FOR_PARTITIONS             = var.s3_bucket_partition_prefix
     SSO_ELEVATOR_SCHEDULED_REVOCATION_RULE_NAME = aws_cloudwatch_event_rule.sso_elevator_scheduled_revocation.name
@@ -72,7 +73,6 @@ module "access_revoker" {
     APPROVER_RENOTIFICATION_INITIAL_WAIT_TIME  = var.approver_renotification_initial_wait_time
     APPROVER_RENOTIFICATION_BACKOFF_MULTIPLIER = var.approver_renotification_backoff_multiplier
     SECONDARY_FALLBACK_EMAIL_DOMAINS           = jsonencode(var.secondary_fallback_email_domains)
-    SEND_DM_IF_USER_NOT_IN_CHANNEL             = var.send_dm_if_user_not_in_channel
   }
 
   allowed_triggers = {
@@ -123,6 +123,19 @@ data "aws_iam_policy_document" "revoker" {
     effect    = "Allow"
     actions   = ["lambda:ListVersionsByFunction", "lambda:GetAlias"]
     resources = [local.requester_lambda_arn]
+  }
+  # Reminders read a request's click lock (src/click_lock.py is_decided). Lock items only, not the
+  # deferred Slack click payloads stored in the same table.
+  statement {
+    sid       = "ReadClickLocks"
+    effect    = "Allow"
+    actions   = ["dynamodb:GetItem"]
+    resources = [aws_dynamodb_table.requester.arn]
+    condition {
+      test     = "ForAllValues:StringLike"
+      variable = "dynamodb:LeadingKeys"
+      values   = ["request#*"]
+    }
   }
   # Qualified ARNs only, so the function itself can't be deleted; Lambda refuses to delete a
   # version an alias points to.

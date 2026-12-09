@@ -1,5 +1,5 @@
-"""An in-memory stand-in for the requester's DynamoDB table: the low-level put_item, update_item and
-delete_item, with the condition expressions the code uses evaluated as DynamoDB would."""
+"""An in-memory stand-in for the requester's DynamoDB table: the low-level get_item, put_item, update_item
+and delete_item, with the condition expressions the code uses evaluated as DynamoDB would."""
 
 import re
 from typing import Callable
@@ -75,6 +75,7 @@ class FakeTable:
         self.before_write = None
         # The operation whose next write lands but whose response is lost, so the client sends it again.
         self.lose_response_of: str | None = None
+        self.gets: list[dict] = []
 
     def _check(self, operation: str, key: str, call: dict) -> None:
         """Validates and evaluates call's condition as DynamoDB would, against the item at key."""
@@ -103,6 +104,11 @@ class FakeTable:
             self._check(operation, key, call)
             result = apply()
         return result
+
+    def get_item(self, **call) -> dict:  # noqa: ANN003
+        self.gets.append(call)
+        item = self.items.get(call["Key"]["pk"]["S"])
+        return {"Item": item} if item else {}
 
     def put_item(self, **call) -> None:  # noqa: ANN003
         if self.put_error:
