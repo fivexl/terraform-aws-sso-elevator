@@ -1,7 +1,7 @@
 locals {
   # Lambda runtime (python<version>) for the zip-deployed functions and the dependency layer.
   # Keep in step with the src/docker base images and requires-python in src/ and layer/.
-  python_version = "3.14"
+  python_version = "3.15"
 
   revoker_lambda_arn   = "arn:aws:lambda:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:function:${var.revoker_lambda_name}"
   requester_lambda_arn = "arn:aws:lambda:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:function:${var.requester_lambda_name}"
