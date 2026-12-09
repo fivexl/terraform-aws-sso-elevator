@@ -20,7 +20,7 @@ RUN --mount=from=uv,source=/uv,target=/bin/uv \
     --mount=type=bind,source=layer/uv.lock,target=uv.lock \
     --mount=type=bind,source=layer/pyproject.toml,target=pyproject.toml \
     uv export --frozen --no-emit-workspace --no-dev --no-editable -o requirements.txt && \
-    uv pip install --python-platform linux --target /asset/python -r requirements.txt
+    uv pip install --target /asset/python -r requirements.txt
 
 # Final stage for layer - this is an asset-only image, not a runnable container
 FROM scratch

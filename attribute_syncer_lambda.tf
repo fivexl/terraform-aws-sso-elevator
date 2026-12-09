@@ -21,10 +21,11 @@ module "attribute_syncer" {
   image_uri      = var.use_pre_created_image ? "${var.ecr_owner_account_id}.dkr.ecr.${data.aws_region.current.region}.amazonaws.com/${var.ecr_repo_name}:attribute-syncer-${var.ecr_repo_tag}" : null
 
   # Build zip from source code using Docker
-  hash_extra      = var.use_pre_created_image ? "" : var.attribute_syncer_lambda_name
-  handler         = var.use_pre_created_image ? "" : "attribute_syncer.lambda_handler"
-  runtime         = var.use_pre_created_image ? "" : "python${local.python_version}"
-  build_in_docker = var.use_pre_created_image ? false : true
+  hash_extra                = var.use_pre_created_image ? "" : "${var.attribute_syncer_lambda_name}-${var.lambda_architecture}"
+  handler                   = var.use_pre_created_image ? "" : "attribute_syncer.lambda_handler"
+  runtime                   = var.use_pre_created_image ? "" : "python${local.python_version}"
+  build_in_docker           = var.use_pre_created_image ? false : true
+  docker_additional_options = local.lambda_docker_options
   source_path = var.use_pre_created_image ? [] : [
     {
       path             = "${path.module}/src/"

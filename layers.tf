@@ -7,10 +7,13 @@ module "sso_elevator_dependencies" {
   layer_name      = "sso_elevator_dependencies"
   description     = "powertools-pydantic/boto3/slack_bolt"
 
-  compatible_runtimes      = ["python${local.python_version}"]
-  compatible_architectures = [var.lambda_architecture]
-  build_in_docker          = true
-  runtime                  = "python${local.python_version}"
+  compatible_runtimes       = ["python${local.python_version}"]
+  compatible_architectures  = [var.lambda_architecture]
+  build_in_docker           = true
+  docker_additional_options = local.lambda_docker_options
+  # The package hash ignores Docker options; without this, switching architecture reuses the old zip.
+  hash_extra = var.lambda_architecture
+  runtime    = "python${local.python_version}"
   source_path = [{
     path             = "${path.module}/layer"
     pip_requirements = "${path.module}/layer/requirements.txt"

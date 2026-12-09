@@ -3,6 +3,10 @@ locals {
   # Keep in step with the src/docker base images and requires-python in src/ and layer/.
   python_version = "3.15"
 
+  # The zip builds run `docker run` on the host's platform unless told otherwise, which
+  # would put the host's native wheels (pydantic_core) into the Lambda package.
+  lambda_docker_options = ["--platform", var.lambda_architecture == "arm64" ? "linux/arm64" : "linux/amd64"]
+
   revoker_lambda_arn   = "arn:aws:lambda:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:function:${var.revoker_lambda_name}"
   requester_lambda_arn = "arn:aws:lambda:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:function:${var.requester_lambda_name}"
   requester_alias_name = "live"
