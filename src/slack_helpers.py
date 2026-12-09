@@ -560,6 +560,13 @@ def intake_outcome(client: WebClient, decision: access_control.AccessRequestDeci
     raise ValueError(f"Unhandled decision reason: {decision.reason}")
 
 
+def post_intake_outcome(client: WebClient, outcome: IntakeOutcome, ts: str, requester_slack_id: str, dm_requester: bool) -> None:
+    if outcome.thread_reply:
+        post_thread_reply(client, cfg.slack_channel_id, ts, outcome.thread_reply)
+    if outcome.dm and dm_requester:
+        send_dm(client, requester_slack_id, outcome.dm)
+
+
 def report_grant_outcome(  # noqa: PLR0913
     client: WebClient,
     channel_id: str,
@@ -957,3 +964,21 @@ class ButtonClickedPayload(BaseModel):
             "message": values["message"],
             "request": json.loads(jp.search("actions[0].value", values)),
         }
+
+
+def get_clicker(client: WebClient, payload: ButtonClickedPayload) -> Optional[entities.slack.User]:
+    """The approver who clicked, or None after telling them privately that they could not be looked up,
+    as when they are in another Slack workspace."""
+    try:
+        return get_user(client, id=payload.approver_slack_id)
+    except Exception as e:
+        logger.exception(f"Failed to get approver user info: {e}")
+        post_ephemeral(
+            client,
+            payload.channel_id,
+            payload.approver_slack_id,
+            "Unable to process this approval - approver information could not be retrieved.\n"
+            f"This may happen if the approver <@{payload.approver_slack_id}> is from a different Slack workspace.\n"
+            "Please check the module configuration.",
+        )
+        return None

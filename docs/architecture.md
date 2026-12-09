@@ -78,7 +78,7 @@ Two clicks on the same request can run at once in different Lambda containers: t
 Slack makes everyone @-mentioned in a thread reply follow that thread, so the approvers mentioned in "waiting for your approval" are notified of every later reply. Once a request is decided, Elevator therefore posts nothing new in its thread except failures: "Granting access failed", "Nothing to revoke", and the fallback below. Card edits notify nobody.
 
 - Granted (with any warnings) and ended go to the requester by direct message with a link to the request, whatever their channel membership or `send_dm_if_user_not_in_channel`. If the DM fails, Elevator replies in the thread and mentions the requester instead.
-- Replies to a clicker are ephemeral, visible only to them. They cover: already decided, discard failed, not allowed to approve, a request made before an Elevator upgrade, and an approver Slack could not look up. Slack does not deliver them to someone outside the channel; such a failure is only logged.
+- Replies to a clicker are ephemeral, visible only to them, on account and group requests alike. They cover: already decided, discard failed, not allowed to approve, a request made before an Elevator upgrade, and an approver Slack could not look up. Slack does not deliver them to someone outside the channel; such a failure is only logged.
 
 ## Outage Behaviour
 

@@ -731,19 +731,8 @@ def handle_button_click(body: dict, client: WebClient, context: BoltContext) -> 
     request = payload.request
 
     logger.info("Button click payload", extra={"payload": payload})
-    # Approver might be from different Slack workspace, if so, get_user will fail.
-    try:
-        approver = slack_helpers.get_user(client, id=payload.approver_slack_id)
-    except Exception as e:
-        logger.warning(f"Failed to get approver user info: {e}")
-        slack_helpers.post_ephemeral(
-            client,
-            payload.channel_id,
-            payload.approver_slack_id,
-            f"""Unable to process this approval - approver information could not be retrieved.
-            This may happen if the approver <@{payload.approver_slack_id}> is from a different Slack workspace.
-            Please check the module configuration.""",
-        )
+    approver = slack_helpers.get_clicker(client, payload)
+    if approver is None:
         return None
     requester = slack_helpers.get_user(client, id=request.requester_slack_id)
     dm_requester = slack_helpers.should_dm(client, requester.id)
@@ -911,10 +900,7 @@ def process_access_request(
     text, blocks = slack_helpers.build_request_message(card, outcome.state)
     ts = client.chat_postMessage(channel=cfg.slack_channel_id, blocks=blocks, text=text)["ts"]
     dm_requester = slack_helpers.should_dm(client, requester.id)
-    if outcome.thread_reply:
-        slack_helpers.post_thread_reply(client, cfg.slack_channel_id, ts, outcome.thread_reply)
-    if outcome.dm and dm_requester:
-        slack_helpers.send_dm(client, requester.id, outcome.dm)
+    slack_helpers.post_intake_outcome(client, outcome, ts, requester.id, dm_requester)
     if outcome.state.is_pending:
         _schedule_pending_request_events(ts)
     elif decision.reason == access_control.DecisionReason.RequiresApproval:

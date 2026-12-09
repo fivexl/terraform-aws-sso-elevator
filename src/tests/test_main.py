@@ -17,6 +17,7 @@ import botocore.exceptions
 import pytest
 
 from .fake_dynamodb import FakeTable
+from .slack_calls import dms_to, ephemerals, thread_replies
 from .proof_helpers import SESSION_TOKEN, SIGNATURE, make_body, proof_query
 
 # STS identity per proof nonce: _cli_request_event registers it, the fixture's fake STS returns it.
@@ -1419,19 +1420,6 @@ def _texts(method: MagicMock) -> list[str]:
     return [c.kwargs.get("text") or "" for c in method.call_args_list]
 
 
-def _thread_replies(client: MagicMock) -> list[str]:
-    return [c.kwargs["text"] for c in client.chat_postMessage.call_args_list if c.kwargs.get("thread_ts")]
-
-
-def _requester_dms(client: MagicMock) -> list[str]:
-    return [c.kwargs["text"] for c in client.chat_postMessage.call_args_list if c.kwargs["channel"] == "U_REQ"]
-
-
-def _ephemerals(client: MagicMock) -> list[tuple[str, str]]:
-    """Replies only the clicker sees: none of them notifies the thread's followers (#279)."""
-    return [(c.kwargs["user"], c.kwargs["text"]) for c in client.chat_postEphemeral.call_args_list]
-
-
 def _decision(main_module, reason, grant=False, approvers=frozenset()):  # noqa: ANN001, ANN202
     return main_module.access_control.AccessRequestDecision(
         grant=grant, reason=reason, based_on_statements=frozenset(), approvers=approvers
@@ -1476,7 +1464,7 @@ def test_process_access_request_reflects_a_grant_failure_instead_of_claiming_suc
 
     assert client.chat_postMessage.call_args_list[0].kwargs["text"].startswith(":hourglass_flowing_sand: *Processing")
     assert client.chat_update.call_args.kwargs["text"].startswith(":x: *Failed")
-    assert "Granting access failed: boom" in _thread_replies(client)[0]
+    assert "Granting access failed: boom" in thread_replies(client)[0]
     assert not any("access granted" in t for t in _texts(client.chat_postMessage) + _texts(client.chat_update))
 
 
@@ -1500,8 +1488,8 @@ def test_process_access_request_shows_the_outcome_only_after_the_grant(main_modu
     assert final["text"] == ":white_check_mark: *Auto-approved · FullOrgAdmin → aft #111111111111 for* <@U_REQ>"
     status = next(b for b in final["blocks"] if b["block_id"] == "status")["elements"][0]["text"]
     assert status.startswith("Self-approval allowed · access ends at <!date^")
-    assert _requester_dms(client)[0].startswith("FullOrgAdmin → aft #111111111111: access granted, ends at <!date^")
-    assert _thread_replies(client) == []
+    assert dms_to(client, "U_REQ")[0].startswith("FullOrgAdmin → aft #111111111111: access granted, ends at <!date^")
+    assert thread_replies(client) == []
     assert not any("will be approved automatically" in t for t in _texts(client.chat_postMessage))
 
 
@@ -1513,8 +1501,8 @@ def test_process_access_request_pings_the_requester_even_when_the_final_update_f
     (_, succeeded, _), _, _ = _process(main_module, client, decision)
 
     assert succeeded is True
-    assert _requester_dms(client)[0].startswith("FullOrgAdmin → aft #111111111111: access granted")
-    assert _thread_replies(client) == []
+    assert dms_to(client, "U_REQ")[0].startswith("FullOrgAdmin → aft #111111111111: access granted")
+    assert thread_replies(client) == []
 
 
 def test_process_access_request_dms_the_grant_to_a_requester_in_the_channel(main_module):
@@ -1526,10 +1514,10 @@ def test_process_access_request_dms_the_grant_to_a_requester_in_the_channel(main
 
     _process(main_module, client, decision)
 
-    (dm,) = _requester_dms(client)
+    (dm,) = dms_to(client, "U_REQ")
     assert dm.startswith("FullOrgAdmin → aft #111111111111: access granted, ends at <!date^")
     assert dm.endswith("\n<https://x.slack.com/archives/x/p123456|View request>")
-    assert _thread_replies(client) == []
+    assert thread_replies(client) == []
 
 
 def test_process_access_request_still_notifies_when_channel_membership_check_fails(main_module):
@@ -1542,7 +1530,7 @@ def test_process_access_request_still_notifies_when_channel_membership_check_fai
 
     assert succeeded is True
     assert client.chat_update.call_args_list
-    assert any("access granted" in t for t in _requester_dms(client))
+    assert any("access granted" in t for t in dms_to(client, "U_REQ"))
 
 
 def test_process_access_request_shows_a_grant_still_provisioning_as_granted(main_module):
@@ -1554,8 +1542,8 @@ def test_process_access_request_shows_a_grant_still_provisioning_as_granted(main
     assert succeeded is True
     assert result.provisioning
     assert client.chat_update.call_args.kwargs["text"].startswith(":hourglass_flowing_sand: *Granted")
-    assert "Identity Center is still provisioning it" in _requester_dms(client)[0]
-    assert _thread_replies(client) == []
+    assert "Identity Center is still provisioning it" in dms_to(client, "U_REQ")[0]
+    assert thread_replies(client) == []
 
 
 def _old_revoke_event(main_module):  # noqa: ANN001, ANN202
@@ -1608,10 +1596,10 @@ def test_process_access_request_shows_an_audit_write_failure_as_approved_with_a_
 
     assert succeeded is True
     assert client.chat_update.call_args_list[0].kwargs["text"].startswith(":white_check_mark: *Auto-approved")
-    dm = _requester_dms(client)[0]
+    dm = dms_to(client, "U_REQ")[0]
     assert dm.startswith("FullOrgAdmin → aft #111111111111: access granted, ends at <!date^")
     assert "but the audit record could not be written: s3 down\n" in dm
-    assert _thread_replies(client) == []
+    assert thread_replies(client) == []
     extended = next(c.kwargs for c in client.chat_update.call_args_list if c.kwargs["ts"] == "100.1")
     assert extended["text"].startswith(":repeat: *Extended")
 
@@ -1629,7 +1617,7 @@ def test_process_access_request_posts_pending_with_buttons_and_pings_approvers(m
     posted = client.chat_postMessage.call_args_list[0].kwargs
     assert posted["text"].endswith("*for 1 hour*")
     assert any(b["block_id"] == "buttons" for b in posted["blocks"])
-    assert _thread_replies(client) == ["<@U_APP>: waiting for your approval"]
+    assert thread_replies(client) == ["<@U_APP>: waiting for your approval"]
     mock_discard.assert_called_once()
     # Called for every decision so a refusal can be audited; this one grants nothing.
     assert mock_execute.call_args.kwargs["decision"] is decision
@@ -1650,7 +1638,7 @@ def test_process_access_request_reports_not_succeeded_when_requires_approval_fin
     posted = client.chat_postMessage.call_args_list[0].kwargs
     assert posted["text"].startswith(":x: *Failed")
     assert not any(b["block_id"] == "buttons" for b in posted["blocks"])
-    assert "None of the approvers" in _thread_replies(client)[0]
+    assert "None of the approvers" in thread_replies(client)[0]
     mock_discard.assert_not_called()
 
 
@@ -1671,7 +1659,7 @@ def test_process_access_request_posts_refusals_as_failed(main_module, reason, st
     assert succeeded is False
     posted = client.chat_postMessage.call_args_list[0].kwargs
     assert next(b for b in posted["blocks"] if b["block_id"] == "status")["elements"][0]["text"] == status
-    assert len(_thread_replies(client)) == 1
+    assert len(thread_replies(client)) == 1
     assert mock_execute.call_args.kwargs["decision"] is decision
 
 
@@ -1726,7 +1714,7 @@ def test_process_access_request_no_approvers_in_slack_audit_failure_keeps_the_sl
     _process_auditing(main_module, client, decision, approvers=([], ["approver@example.com"]), log_error=RuntimeError("s3 down"))
 
     assert client.chat_postMessage.call_args_list[0].kwargs["text"].startswith(":x: *Failed")
-    assert "None of the approvers" in _thread_replies(client)[0]
+    assert "None of the approvers" in thread_replies(client)[0]
 
 
 # ---------------------------------------------------------------------------
@@ -1782,7 +1770,7 @@ def test_handle_button_click_reflects_a_grant_failure_instead_of_claiming_succes
         _click(main_module, _button_click_body(main_module), client, execute=_fail)
 
     assert client.chat_update.call_args.kwargs["text"].startswith(":x: *Failed · FullOrgAdmin → aft")
-    assert _thread_replies(client) == ["Granting access failed: boom: permission set not found"]
+    assert thread_replies(client) == ["Granting access failed: boom: permission set not found"]
 
 
 def _client_error(code: str, operation: str) -> botocore.exceptions.ClientError:
@@ -1799,8 +1787,8 @@ def test_handle_button_click_shows_an_unconfirmed_grant_on_the_card(main_module)
 
     assert result is None
     assert client.chat_update.call_args.kwargs["text"].startswith(":warning: *Unconfirmed · FullOrgAdmin → aft")
-    assert "could not confirm whether access was granted: ConflictException" in _requester_dms(client)[0]
-    assert _thread_replies(client) == []
+    assert "could not confirm whether access was granted: ConflictException" in dms_to(client, "U_REQ")[0]
+    assert thread_replies(client) == []
 
 
 @pytest.fixture
@@ -1834,8 +1822,8 @@ def test_handle_button_click_approve_racing_approve_grants_once(main_module, loc
 
     first_execute.assert_called_once()
     second_execute.assert_not_called()
-    assert _ephemerals(client) == [("U_APPROVER", main_module.slack_helpers.ALREADY_DECIDED_REPLY)]
-    assert _thread_replies(client) == []
+    assert ephemerals(client) == [("U_APPROVER", main_module.slack_helpers.ALREADY_DECIDED_REPLY)]
+    assert thread_replies(client) == []
     assert client.chat_update.call_args.kwargs["text"].startswith(":white_check_mark: *Approved")
     assert [i["phase"]["S"] for i in lock_table.items.values()] == ["done"]
 
@@ -1848,8 +1836,8 @@ def test_handle_button_click_discard_while_approve_grants_is_refused(main_module
 
     assert client.chat_update.call_args.kwargs["text"].startswith(":white_check_mark: *Approved")
     assert not any(t.startswith(":wastebasket:") for t in _texts(client.chat_update))
-    assert _ephemerals(client) == [("U_APPROVER", main_module.slack_helpers.ALREADY_DECIDED_REPLY)]
-    assert _thread_replies(client) == []
+    assert ephemerals(client) == [("U_APPROVER", main_module.slack_helpers.ALREADY_DECIDED_REPLY)]
+    assert thread_replies(client) == []
 
 
 @pytest.mark.usefixtures("lock_table")
@@ -1861,8 +1849,8 @@ def test_handle_button_click_approve_while_discard_runs_is_refused(main_module):
     approve_execute.assert_not_called()
     assert _texts(client.chat_update) == [client.chat_update.call_args.kwargs["text"]]
     assert client.chat_update.call_args.kwargs["text"].startswith(":wastebasket: *Discarded")
-    assert _ephemerals(client) == [("U_APPROVER", main_module.slack_helpers.ALREADY_DECIDED_REPLY)]
-    assert _thread_replies(client) == []
+    assert ephemerals(client) == [("U_APPROVER", main_module.slack_helpers.ALREADY_DECIDED_REPLY)]
+    assert thread_replies(client) == []
 
 
 @pytest.mark.usefixtures("lock_table")
@@ -1875,8 +1863,8 @@ def test_handle_button_click_approve_queued_after_a_discard_is_refused(main_modu
 
     mock_execute.assert_not_called()
     assert client.chat_update.call_count == 1  # Discarded only
-    assert _ephemerals(client) == [("U_APPROVER", main_module.slack_helpers.ALREADY_DECIDED_REPLY)]
-    assert _thread_replies(client) == []
+    assert ephemerals(client) == [("U_APPROVER", main_module.slack_helpers.ALREADY_DECIDED_REPLY)]
+    assert thread_replies(client) == []
 
 
 def test_handle_button_click_discard_that_fails_to_show_releases_the_request(main_module, lock_table):
@@ -1933,7 +1921,7 @@ def test_handle_button_click_taken_over_before_the_grant_grants_nothing(main_mod
     assert result is None
     grant.assert_not_called()
     assert client.chat_update.call_args.kwargs["text"].startswith(":hourglass_flowing_sand: *Processing")
-    assert _thread_replies(client) == []
+    assert thread_replies(client) == []
     (item,) = lock_table.items.values()
     assert (item["owner"]["S"], item["phase"]["S"]) == ("another-click", "claimed")
 
@@ -1980,8 +1968,8 @@ def test_handle_button_click_on_an_expired_request_grants_nothing(main_module, l
 
     mock_execute.assert_not_called()
     client.chat_update.assert_not_called()
-    assert _ephemerals(client) == [("U_APPROVER", main_module.slack_helpers.ALREADY_DECIDED_REPLY)]
-    assert _thread_replies(client) == []
+    assert ephemerals(client) == [("U_APPROVER", main_module.slack_helpers.ALREADY_DECIDED_REPLY)]
+    assert thread_replies(client) == []
     assert [i["phase"]["S"] for i in lock_table.items.values()] == ["done"]
 
 
@@ -2004,8 +1992,8 @@ def test_handle_button_click_taking_over_a_discard_whose_done_writes_failed_gran
     _, mock_execute, *_ = _click(main_module, _button_click_body(main_module), client)
 
     mock_execute.assert_not_called()
-    assert _ephemerals(client) == [("U_APPROVER", main_module.slack_helpers.ALREADY_DECIDED_REPLY)]
-    assert _thread_replies(client) == []
+    assert ephemerals(client) == [("U_APPROVER", main_module.slack_helpers.ALREADY_DECIDED_REPLY)]
+    assert thread_replies(client) == []
     (approve,) = lock_table.items.values()
     assert approve["owner"] != discard["owner"]  # taken over, then closed
     assert approve["phase"]["S"] == "done"
@@ -2030,8 +2018,8 @@ def test_handle_button_click_holds_the_request_until_its_failure_is_shown(main_m
 
     ((_, second_execute, *_),) = seconds
     second_execute.assert_not_called()
-    assert _ephemerals(client) == [("U_APPROVER", main_module.slack_helpers.ALREADY_DECIDED_REPLY)]
-    assert _thread_replies(client) == ["Granting access failed: user not found"]
+    assert ephemerals(client) == [("U_APPROVER", main_module.slack_helpers.ALREADY_DECIDED_REPLY)]
+    assert thread_replies(client) == ["Granting access failed: user not found"]
     assert lock_table.items == {}
 
 
@@ -2066,7 +2054,7 @@ def test_handle_button_click_reports_other_grant_errors_as_failures(main_module,
         _click(main_module, _button_click_body(main_module), client, execute=_fail)
 
     assert client.chat_update.call_args.kwargs["text"].startswith(":x: *Failed")
-    assert _thread_replies(client) == [f"Granting access failed: {error}"]
+    assert thread_replies(client) == [f"Granting access failed: {error}"]
 
 
 def test_handle_button_click_shows_approved_and_pings_the_requester(main_module):
@@ -2077,11 +2065,11 @@ def test_handle_button_click_shows_approved_and_pings_the_requester(main_module)
     assert mock_execute.call_args.kwargs["channel_id"] == "C123"
     assert mock_execute.call_args.kwargs["message_ts"] == "12345.6789"
     assert client.chat_update.call_args.kwargs["text"] == ":white_check_mark: *Approved · FullOrgAdmin → aft #111111111111 for* <@U_REQ>"
-    (dm,) = _requester_dms(client)
+    (dm,) = dms_to(client, "U_REQ")
     assert dm.startswith("FullOrgAdmin → aft #111111111111: access granted, ends at")
     assert "You are receiving this" not in dm
-    assert _thread_replies(client) == []
-    assert _ephemerals(client) == []
+    assert thread_replies(client) == []
+    assert ephemerals(client) == []
 
 
 def test_handle_button_click_falls_back_to_a_thread_reply_when_the_grant_dm_fails(main_module):
@@ -2096,7 +2084,7 @@ def test_handle_button_click_falls_back_to_a_thread_reply_when_the_grant_dm_fail
 
     _click(main_module, _button_click_body(main_module), client)
 
-    (reply,) = _thread_replies(client)
+    (reply,) = thread_replies(client)
     assert reply.startswith("<@U_REQ> FullOrgAdmin → aft #111111111111: access granted, ends at")
 
 
@@ -2109,7 +2097,7 @@ def test_handle_button_click_from_an_approver_slack_cannot_look_up_replies_only_
     ):
         assert main_module.handle_button_click.__wrapped__(body=_button_click_body(main_module), client=client, context={}) is None
 
-    ((user, text),) = _ephemerals(client)
+    ((user, text),) = ephemerals(client)
     assert user == "U_APPROVER"
     assert text.startswith("Unable to process this approval - approver information could not be retrieved.")
     client.chat_postMessage.assert_not_called()
@@ -2161,7 +2149,7 @@ def test_handle_button_click_notification_failure_after_a_successful_grant_is_no
     result, _, _, _ = _click(main_module, _button_click_body(main_module), client)
 
     assert result is None
-    assert _requester_dms(client)[0].startswith("FullOrgAdmin → aft #111111111111: access granted")
+    assert dms_to(client, "U_REQ")[0].startswith("FullOrgAdmin → aft #111111111111: access granted")
 
 
 def test_handle_button_click_discard_shows_discarded_without_a_thread_reply(main_module):
@@ -2170,7 +2158,7 @@ def test_handle_button_click_discard_shows_discarded_without_a_thread_reply(main
     _, mock_execute, _, _ = _click(main_module, _button_click_body(main_module, action="discard"), client)
 
     assert client.chat_update.call_args.kwargs["text"].startswith(":wastebasket: *Discarded")
-    assert _thread_replies(client) == []
+    assert thread_replies(client) == []
     assert any(
         c.kwargs["channel"] == "U_REQ" and "discarded by <@U_APPROVER>" in c.kwargs["text"] for c in client.chat_postMessage.call_args_list
     )
@@ -2184,7 +2172,7 @@ def test_handle_button_click_discard_that_fails_to_show_tells_the_approver_not_t
 
     _click(main_module, _button_click_body(main_module, action="discard"), client)
 
-    assert _ephemerals(client) == [("U_APPROVER", "The discard did not go through, please try again.")]
+    assert ephemerals(client) == [("U_APPROVER", "The discard did not go through, please try again.")]
     client.chat_postMessage.assert_not_called()
 
 
@@ -2228,7 +2216,7 @@ def test_handle_button_click_not_permitted_writes_no_audit_entry(main_module):
     with patch.object(main_module.s3, "log_operation") as mock_log_operation:
         _click(main_module, _button_click_body(main_module), client, decision=decision)
 
-    assert _ephemerals(client) == [("U_APPROVER", "You can not approve this request")]
+    assert ephemerals(client) == [("U_APPROVER", "You can not approve this request")]
     client.chat_postMessage.assert_not_called()
     mock_log_operation.assert_not_called()
 
@@ -2248,7 +2236,7 @@ def test_handle_button_click_on_a_pre_upgrade_message_asks_to_request_again(main
     with patch.object(main_module.access_control, "execute_decision") as mock_execute:
         main_module.handle_button_click.__wrapped__(body=body, client=client, context={})
 
-    assert _ephemerals(client) == [("U_APPROVER", "This request was made before an Elevator upgrade — please request again")]
+    assert ephemerals(client) == [("U_APPROVER", "This request was made before an Elevator upgrade — please request again")]
     client.chat_postMessage.assert_not_called()
     stripped = client.chat_update.call_args.kwargs
     assert stripped["ts"] == "12345.6789"

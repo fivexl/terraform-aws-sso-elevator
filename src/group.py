@@ -62,10 +62,7 @@ def handle_request_for_group_access_submittion(
     text, blocks = slack_helpers.build_request_message(card, outcome.state)
     ts = client.chat_postMessage(channel=cfg.slack_channel_id, blocks=blocks, text=text)["ts"]
     dm_requester = slack_helpers.should_dm(client, requester.id)
-    if outcome.thread_reply:
-        slack_helpers.post_thread_reply(client, cfg.slack_channel_id, ts, outcome.thread_reply)
-    if outcome.dm and dm_requester:
-        slack_helpers.send_dm(client, requester.id, outcome.dm)
+    slack_helpers.post_intake_outcome(client, outcome, ts, requester.id, dm_requester)
     if outcome.state.is_pending:
         schedule.schedule_discard_buttons_event(schedule_client=schedule_client, time_stamp=ts, channel_id=cfg.slack_channel_id)  # type: ignore # noqa: PGH003
         schedule.schedule_approver_notification_event(
@@ -129,11 +126,13 @@ def handle_request_for_group_access_submittion(
 
 
 @handle_errors
-def handle_group_button_click(payload: slack_helpers.ButtonClickedPayload, client: WebClient, context: BoltContext) -> None:  # noqa: ARG001
+def handle_group_button_click(payload: slack_helpers.ButtonClickedPayload, client: WebClient, context: BoltContext) -> None:  # noqa: ARG001, PLR0911
     """Approve/Discard on a group request; main.handle_button_click routes here by the request's kind."""
     request: slack_helpers.RequestForGroupAccess = payload.request  # type: ignore # noqa: PGH003
     logger.info("Button click payload", extra={"payload": payload})
-    approver = slack_helpers.get_user(client, id=payload.approver_slack_id)
+    approver = slack_helpers.get_clicker(client, payload)
+    if approver is None:
+        return None
     requester = slack_helpers.get_user(client, id=request.requester_slack_id)
     dm_requester = slack_helpers.should_dm(client, requester.id)
     card = slack_helpers.RequestCard.from_message(payload.message, slack_helpers.request_subject(request), requester.id)

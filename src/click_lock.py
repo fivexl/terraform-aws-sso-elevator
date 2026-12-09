@@ -164,7 +164,7 @@ def claim(client: WebClient, channel_id: str, ts: str, clicker_slack_id: str) ->
         won = lock.claim()
     except Exception as e:
         logger.exception(f"Could not take the click lock: {e}", extra=lock.where | {"slack_user_id": clicker_slack_id})
-        _ask_to_retry(client, lock, clicker_slack_id)
+        slack_helpers.post_ephemeral(client, channel_id, clicker_slack_id, lazy_runner.CLICK_FAILED)
         return None
     if not won:
         slack_helpers.post_ephemeral(client, channel_id, clicker_slack_id, slack_helpers.ALREADY_DECIDED_REPLY)
@@ -181,7 +181,7 @@ def claim(client: WebClient, channel_id: str, ts: str, clicker_slack_id: str) ->
             logger.warning("The request message was not found", extra=lock.where | {"slack_user_id": clicker_slack_id})
     if message is None:
         lock.release()
-        _ask_to_retry(client, lock, clicker_slack_id)
+        slack_helpers.post_ephemeral(client, channel_id, clicker_slack_id, lazy_runner.CLICK_FAILED)
         return None
     if slack_helpers.shows_decision(message):
         logger.info("The request was decided before this click", extra=lock.where)
@@ -189,10 +189,3 @@ def claim(client: WebClient, channel_id: str, ts: str, clicker_slack_id: str) ->
         slack_helpers.post_ephemeral(client, channel_id, clicker_slack_id, slack_helpers.ALREADY_DECIDED_REPLY)
         return None
     return lock
-
-
-def _ask_to_retry(client: WebClient, lock: Lock, clicker_slack_id: str) -> None:
-    try:
-        client.chat_postEphemeral(channel=lock.where["channel_id"], user=clicker_slack_id, text=lazy_runner.CLICK_FAILED)
-    except Exception as e:
-        logger.exception(f"Could not tell the clicker to try again: {e}", extra=lock.where)
