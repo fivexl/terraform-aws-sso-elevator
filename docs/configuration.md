@@ -77,7 +77,7 @@ For a request, the Elevator collects every statement that matches it (the accoun
 3. **Approvers.** Otherwise the approvers are the union of `Approvers` across all those statements, minus the requester. A statement covering all accounts adds its approvers to every request, even where a narrower statement exists.
 4. **Nobody can approve.** If that set is empty, the request fails with "Nobody can approve this request." This is what happens when the requester is the only approver and self-approval is not allowed. If no statement matches, the request fails with "No statement in the configuration covers this request."
 
-Explicit deny only governs the automatic decision. When someone clicks Approve, the click counts if the clicker is in the `Approvers` of any matching statement. For a click on their own request, that statement must also set `AllowSelfApproval = true`. So a requester denied self-approval by one statement can still approve their own request by clicking, if another matching statement lists them with `AllowSelfApproval = true`. Do not give one person both.
+The same explicit deny applies when someone clicks Approve. The click counts if the clicker is in the `Approvers` of any matching statement. For a click on their own request, that statement must also set `AllowSelfApproval = true`, and no matching statement may set `AllowSelfApproval = false` while listing them in its `Approvers`.
 
 The diagram below shows steps 1-4. It predates `AllowedGroups`/`AllowedUsers`: statements the requester may not use are dropped before its first step.
 
