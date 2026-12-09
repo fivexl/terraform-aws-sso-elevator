@@ -233,3 +233,23 @@ def test_fake_scheduler_rejects_a_duplicate_name_like_the_real_one():
 
     with pytest.raises(botocore.exceptions.ClientError, match="ConflictException"):
         _scheduled(client, _revoke_event("revoke-1"), NOW)
+
+
+def test_approver_reminders_are_not_scheduled_when_approvers_are_not_mentioned():
+    client = MagicMock()
+    with patch.object(schedule, "cfg", MagicMock(approver_renotification_initial_wait_time=15, mention_approvers=False)):
+        schedule.schedule_approver_notification_event(client, message_ts="1.0", channel_id="C1", time_to_wait=timedelta(minutes=15))
+
+    client.create_schedule.assert_not_called()
+
+
+def test_approver_reminders_are_scheduled_when_approvers_are_mentioned():
+    client = MagicMock()
+    with patch.object(
+        schedule,
+        "cfg",
+        MagicMock(approver_renotification_initial_wait_time=15, mention_approvers=True, revoker_function_name="revoker"),
+    ):
+        schedule.schedule_approver_notification_event(client, message_ts="1.0", channel_id="C1", time_to_wait=timedelta(minutes=15))
+
+    client.create_schedule.assert_called_once()

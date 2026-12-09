@@ -97,6 +97,46 @@ def test_requires_approval_all_approvers_found(group_module, slack_client):
     mocks.schedule.schedule_discard_buttons_event.assert_called_once()
 
 
+def test_requires_approval_without_approver_mentions(group_module, slack_client):
+    decision = _decision(access_control.DecisionReason.RequiresApproval, approvers=frozenset(["approver1@example.com"]))
+    sh = group_module.slack_helpers
+
+    with patch.object(sh, "cfg", sh.cfg.model_copy(update={"mention_approvers": False})):
+        mocks = _submit(group_module, slack_client, decision, approvers=([APPROVER_1], []))
+
+    mocks.find.assert_called_once_with(slack_client, decision.approvers)
+    posted = slack_client.chat_postMessage.call_args_list[0].kwargs
+    assert posted["text"].startswith(":closed_lock_with_key: *Pending · group TestGroup")
+    assert any(b["block_id"] == "buttons" for b in posted["blocks"])
+    assert thread_replies(slack_client) == []
+    mocks.schedule.schedule_discard_buttons_event.assert_called_once()
+
+
+def test_requires_approval_without_approver_mentions_notes_missing_approvers(group_module, slack_client):
+    decision = _decision(access_control.DecisionReason.RequiresApproval, approvers=frozenset(["approver1@example.com", "gone@example.com"]))
+    sh = group_module.slack_helpers
+
+    with patch.object(sh, "cfg", sh.cfg.model_copy(update={"mention_approvers": False})):
+        _submit(group_module, slack_client, decision, approvers=([APPROVER_1], ["gone@example.com"]))
+
+    reply = thread_replies(slack_client)[0]
+    assert reply.startswith("Note: some approvers (gone@example.com) could not be found in Slack.")
+    assert "<@" not in reply
+
+
+def test_requires_approval_without_approver_mentions_still_fails_when_no_approvers_found(group_module, slack_client):
+    decision = _decision(access_control.DecisionReason.RequiresApproval, approvers=frozenset(["gone@example.com"]))
+    sh = group_module.slack_helpers
+
+    with patch.object(sh, "cfg", sh.cfg.model_copy(update={"mention_approvers": False})):
+        mocks = _submit(group_module, slack_client, decision, approvers=([], ["gone@example.com"]))
+
+    posted = slack_client.chat_postMessage.call_args_list[0].kwargs
+    assert posted["text"].startswith(":x: *Failed · group TestGroup")
+    assert "None of the approvers" in thread_replies(slack_client)[0]
+    mocks.schedule.schedule_discard_buttons_event.assert_not_called()
+
+
 def test_requires_approval_some_approvers_missing(group_module, slack_client):
     decision = _decision(access_control.DecisionReason.RequiresApproval, approvers=frozenset(["approver1@example.com", "gone@example.com"]))
 

@@ -1623,6 +1623,26 @@ def test_process_access_request_posts_pending_with_buttons_and_pings_approvers(m
     assert mock_execute.call_args.kwargs["decision"] is decision
 
 
+def test_process_access_request_can_wait_for_approval_without_approver_mentions(main_module):
+    client = _slack_client()
+    sh = main_module.slack_helpers
+    approver = main_module.entities.slack.User(id="U_APP", email="approver@example.com", real_name="A")
+    decision = _decision(
+        main_module, main_module.access_control.DecisionReason.RequiresApproval, approvers=frozenset(["approver@example.com"])
+    )
+
+    with patch.object(sh, "cfg", sh.cfg.model_copy(update={"mention_approvers": False})):
+        (_, succeeded, _), _, mock_discard = _process(main_module, client, decision, approvers=([approver], []))
+
+    assert succeeded is True
+    mock_discard.assert_called_once()
+    posted = client.chat_postMessage.call_args_list[0].kwargs
+    assert posted["text"].startswith(":closed_lock_with_key: *Pending")
+    assert any(b["block_id"] == "buttons" for b in posted["blocks"])
+    assert thread_replies(client) == []
+    assert dms_to(client, "U_REQ")[0].startswith("Your request is waiting for approval.\n")
+
+
 def test_process_access_request_reports_not_succeeded_when_requires_approval_finds_no_approvers_in_slack(main_module):
     """RequiresApproval keeps its reason even when no approver exists in Slack,
     but nothing is queued: the request is posted Failed, without buttons."""

@@ -146,6 +146,12 @@ When a Slack email's domain differs from the one in IAM Identity Center, `second
 - The request message in Slack shows a :warning: line when a requester was matched through a fallback domain.
 - If different people share a local part across domains, a request can resolve to the wrong user. Use it only when you cannot align the domains, and remove the entries once you have.
 
+## Approver Mentions
+
+By default, Elevator looks up eligible approvers in Slack and mentions them in the request thread. For teams with large approver groups, set `mention_approvers = false` to leave requests in the approval channel without notifying every approver. Elevator still looks the approvers up: a request fails when none of them is in Slack, and the thread notes any that are missing.
+
+This applies to permission-set and group requests, including requests submitted through the CLI. Approvers can use the buttons in the channel as usual; Elevator still checks their authorization when they act. Approver reminders (`approver_renotification_initial_wait_time`) are not sent, since nobody was notified to begin with. Requester DMs and request expiry keep working as configured.
+
 ## Direct Messages to Requesters
 
 Granted and ended access always go to the requester as a direct message, whatever this setting, so the request's thread stays quiet for approvers ([Slack notifications](architecture.md#slack-notifications)). These DMs need only `chat:write`.
