@@ -74,7 +74,7 @@ data "aws_ssoadmin_instances" "this" {}
 
 module "aws_sso_elevator" {
   source  = "fivexl/sso-elevator/aws"
-  version = "5.0.2"
+  version = "5.1.0"
 
   slack_channel_id = "C0123456789"
   sso_instance_arn = one(data.aws_ssoadmin_instances.this.arns)
