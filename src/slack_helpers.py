@@ -170,9 +170,15 @@ class RequestForAccessView:
 
     @classmethod
     def update_with_accounts_and_permission_sets(
-        cls, accounts: list[entities.aws.Account], permission_sets: list[entities.aws.PermissionSet]
+        cls,
+        accounts: list[entities.aws.Account],
+        permission_sets: list[entities.aws.PermissionSet],
+        management_account_id: str | None = None,
     ) -> View:
+        """management_account_id: set in a delegated deployment. Slack returns private_metadata on
+        Submit, so the ack can refuse that account without an AWS call."""
         view = cls.build()
+        view.private_metadata = management_account_id
         view.blocks = remove_blocks(view.blocks, block_ids=[cls.LOADING_BLOCK_ID])
         view.blocks = insert_blocks(
             blocks=view.blocks,
@@ -183,6 +189,13 @@ class RequestForAccessView:
             after_block_id=cls.REASON_BLOCK_ID,
         )
         return view
+
+    @classmethod
+    def selects_management_account(cls, body: dict) -> bool:
+        """Whether the submitted account is the management account the form was built with."""
+        management_account_id = jp.search("view.private_metadata", body)
+        selected = jp.search(f"view.state.values.{cls.ACCOUNT_BLOCK_ID}.{cls.ACCOUNT_ACTION_ID}.selected_option.value", body)
+        return bool(management_account_id) and selected == management_account_id
 
     @classmethod
     def parse(cls, obj: dict) -> RequestForAccess:

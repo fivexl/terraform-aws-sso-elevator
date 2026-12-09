@@ -41,10 +41,9 @@ _REAL_PERMISSION_SETS = [
 def _fake_accounts_from_config(_org_client, _s3_client, cfg):
     """Mirrors organizations.get_accounts_from_config_with_cache's own
     wildcard-vs-filter contract (see organizations.py), against the fixed
-    catalog above instead of a real Organizations account list."""
-    if "*" in cfg.accounts:
-        return _REAL_ACCOUNTS
-    return [a for a in _REAL_ACCOUNTS if a.id in cfg.accounts]
+    catalog above instead of a real Organizations account list. Not a
+    delegated deployment: no management account ID."""
+    return [a for a in _REAL_ACCOUNTS if "*" in cfg.accounts or a.id in cfg.accounts], None
 
 
 def _fake_permission_sets_from_config(_sso_client, _s3_client, cfg):
@@ -618,6 +617,67 @@ def test_handle_cli_access_request_gives_identical_responses_for_bad_account_vs_
     assert result_bad_account["statusCode"] == 400  # noqa: PLR2004
     assert result_bad_permission_set["statusCode"] == 400  # noqa: PLR2004
     assert result_bad_account["body"] == result_bad_permission_set["body"]
+
+
+_MANAGEMENT_ACCOUNT = "999999999999"
+_HINT = "Use the group-access shortcut for the management account."
+
+
+def _delegated(main_module, accounts: frozenset[str] = frozenset({"*"}), management_account_id: str | None = _MANAGEMENT_ACCOUNT):  # noqa: ANN202
+    """A delegated deployment whose management account is _MANAGEMENT_ACCOUNT; the catalog lists it unless cfg leaves it out."""
+    catalog = [*_REAL_ACCOUNTS, SimpleNamespace(id=_MANAGEMENT_ACCOUNT, name="management")]
+    listed = [a for a in catalog if "*" in accounts or a.id in accounts]
+    cfg = main_module.cfg.model_copy(update={"accounts": accounts, "management_account_request_hint": _HINT})
+    return patch.multiple(main_module, cfg=cfg), patch.object(
+        main_module.organizations, "get_accounts_from_config_with_cache", return_value=(listed, management_account_id)
+    )
+
+
+@pytest.mark.parametrize("permission_set", ["Foo", "made-up-permission-set"])
+@pytest.mark.parametrize("accounts", [frozenset({"*"}), frozenset({"111111111111"})], ids=["wildcard", "config-leaves-it-out"])
+def test_handle_cli_access_request_explains_the_management_account_of_a_delegated_deployment(main_module, permission_set, accounts):
+    """Same hint whatever the permission set, so it reveals nothing about which permission sets exist."""
+    event = _cli_request_event(
+        body={"account": _MANAGEMENT_ACCOUNT, "permission_set": permission_set, "reason": "x", "duration": "1"},
+        user_arn="arn:aws:sts::111111111111:assumed-role/AWSReservedSSO_Foo/req@example.com",
+    )
+    patch_cfg, patch_accounts = _delegated(main_module, accounts)
+    with patch_cfg, patch_accounts, patch.object(main_module, "process_access_request") as mock_process:
+        result = main_module.handle_cli_access_request(event)
+    assert result["statusCode"] == 400  # noqa: PLR2004
+    assert _HINT in result["body"]
+    mock_process.assert_not_called()
+
+
+def test_handle_cli_access_request_does_not_check_the_management_account_when_it_is_unknown(main_module):
+    """No management account ID (not delegated, or ARNs unreadable) means no hint: the request goes on as before."""
+    event = _cli_request_event(
+        body={"account": _MANAGEMENT_ACCOUNT, "permission_set": "Foo", "reason": "x", "duration": "1"},
+        user_arn="arn:aws:sts::111111111111:assumed-role/AWSReservedSSO_Foo/req@example.com",
+    )
+    patch_cfg, patch_accounts = _delegated(main_module, management_account_id=None)
+    with (
+        patch_cfg,
+        patch_accounts,
+        patch.object(main_module.slack_helpers, "get_user_by_email", return_value=MagicMock(id="U_REQ", email="req@example.com")),
+        patch.object(main_module, "process_access_request") as mock_process,
+    ):
+        result = main_module.handle_cli_access_request(event)
+    assert _HINT not in result["body"]
+    mock_process.assert_called_once()
+
+
+def test_handle_cli_access_request_keeps_the_shared_rejection_for_other_accounts_of_a_delegated_deployment(main_module):
+    event = _cli_request_event(
+        body={"account": "000000000000", "permission_set": "Foo", "reason": "x", "duration": "1"},
+        user_arn="arn:aws:sts::111111111111:assumed-role/AWSReservedSSO_Foo/req@example.com",
+    )
+    patch_cfg, patch_accounts = _delegated(main_module)
+    with patch_cfg, patch_accounts:
+        result = main_module.handle_cli_access_request(event)
+    assert result["statusCode"] == 400  # noqa: PLR2004
+    assert _HINT not in result["body"]
+    assert "must both be ones this deployment is configured for" in result["body"]
 
 
 def test_handle_cli_access_request_rejects_malformed_account_id(main_module):

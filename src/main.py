@@ -332,7 +332,8 @@ def handle_cli_access_request(event: dict) -> dict:  # noqa: PLR0911, PLR0912, P
         # cold cache, a throttle/5xx propagates the raw botocore error, same
         # as any other AWS call on this path.
         try:
-            real_account_ids = {ac.id for ac in organizations.get_accounts_from_config_with_cache(org_client, s3_client, cfg)}
+            accounts, management_account_id = organizations.get_accounts_from_config_with_cache(org_client, s3_client, cfg)
+            real_account_ids = {ac.id for ac in accounts}
             real_permission_sets = {ps.name: ps for ps in sso.get_permission_sets_from_config_with_cache(sso_client, s3_client, cfg)}
         except (botocore.exceptions.ClientError, botocore.exceptions.BotoCoreError) as e:
             if not sso.is_transient_aws_error(e):
@@ -343,6 +344,10 @@ def handle_cli_access_request(event: dict) -> dict:  # noqa: PLR0911, PLR0912, P
             # but wasn't actually included in the message.
             logger.warning(f"Transient AWS error while fetching the account/permission-set catalog; asking the caller to retry: {e}")
             return _transient_aws_error_response()
+        # Whatever the permission set, so the hint reveals nothing about permission sets. The
+        # management account ID itself is readable by every account in the organization.
+        if account_id == management_account_id:
+            return _cli_response(400, cfg.management_account_request_hint)
         # One shared message for both checks, not a distinct one naming
         # which field was wrong (#194 B8): any authenticated SSO caller can
         # already reach this point (any SSO user in the organization who
@@ -653,7 +658,7 @@ def load_select_options_for_account_access_request(client: WebClient, body: dict
     logger.info("Loading select options for view (accounts and permission sets)")
     logger.debug("Request body", extra={"body": body})
 
-    accounts = organizations.get_accounts_from_config_with_cache(org_client=org_client, s3_client=s3_client, cfg=cfg)
+    accounts, management_account_id = organizations.get_accounts_from_config_with_cache(org_client=org_client, s3_client=s3_client, cfg=cfg)
     permission_sets = sso.get_permission_sets_from_config_with_cache(sso_client=sso_client, s3_client=s3_client, cfg=cfg)
 
     user_id = body.get("user", {}).get("id")
@@ -671,7 +676,7 @@ def load_select_options_for_account_access_request(client: WebClient, body: dict
 
     if accounts and permission_sets:
         view = slack_helpers.RequestForAccessView.update_with_accounts_and_permission_sets(
-            accounts=accounts, permission_sets=permission_sets
+            accounts=accounts, permission_sets=permission_sets, management_account_id=management_account_id
         )
     else:
         logger.info("Requester is not eligible for any statement, showing empty state", extra={"requester_email": requester.email})
@@ -1004,6 +1009,10 @@ def handle_request_for_access_submittion(
     context: BoltContext,  # noqa: ARG001
 ) -> None:
     logger.info("Handling request for access submission")
+    # Bolt runs lazy listeners even after an errors ack, so the refused submission must stop here too.
+    if slack_helpers.RequestForAccessView.selects_management_account(body):
+        logger.info("Ignored a submission for the management account; the form showed why")
+        return
     request = slack_helpers.RequestForAccessView.parse(body)
     logger.info("View submitted", extra={"view": request})
     requester = slack_helpers.get_user(client, id=request.requester_slack_id)
@@ -1014,8 +1023,19 @@ def handle_request_for_access_submittion(
     process_access_request(request=request, requester=requester, client=client)
 
 
+def acknowledge_request_for_access(ack: Ack, body: dict) -> None:
+    """A delegated deployment cannot grant the management account: keep the form open with the reason."""
+    if slack_helpers.RequestForAccessView.selects_management_account(body):
+        ack(
+            response_action="errors",
+            errors={slack_helpers.RequestForAccessView.ACCOUNT_BLOCK_ID: cfg.management_account_request_hint},
+        )
+        return
+    ack()
+
+
 app.view(slack_helpers.RequestForAccessView.CALLBACK_ID)(
-    ack=acknowledge_request,
+    ack=acknowledge_request_for_access,
     lazy=[handle_request_for_access_submittion],
 )
 

@@ -6,6 +6,8 @@ from .model import BaseModel
 class Account(BaseModel):
     id: str
     name: str
+    # None for accounts cached before the field existed.
+    arn: str | None = None
 
 
 class PermissionSet(BaseModel):

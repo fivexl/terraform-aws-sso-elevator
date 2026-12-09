@@ -666,33 +666,6 @@ def get_account_assignment_information(
     )
 
 
-def get_account_assignment_information_with_cache(
-    sso_client: SSOAdminClient,
-    cfg: config.Config,
-    org_client: OrganizationsClient,
-    s3_client: S3Client,
-) -> list[AccountAssignment]:
-    """Get account assignment information with cache fallback.
-
-    Args:
-        sso_client: SSO Admin client
-        cfg: Application configuration
-        org_client: Organizations client
-        s3_client: S3 client for cache
-
-    Returns:
-        List of account assignments
-    """
-    accounts = organizations.get_accounts_from_config_with_cache(org_client, s3_client, cfg)
-    permission_sets = get_permission_sets_from_config_with_cache(sso_client, s3_client, cfg)
-    return list_user_account_assignments(
-        sso_client,
-        cfg.sso_instance_arn,
-        [a.id for a in accounts],
-        [ps.arn for ps in permission_sets],
-    )
-
-
 # -----------------Group Assignments-----------------#
 
 
