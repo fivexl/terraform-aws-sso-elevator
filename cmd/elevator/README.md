@@ -33,7 +33,7 @@ brew install elevator
 curl -fsSL https://raw.githubusercontent.com/fivexl/terraform-aws-sso-elevator/main/install.sh | sh
 ```
 
-Downloads the right binary for your OS/arch from GitHub Releases, verifies its checksum, and installs it to `~/.local/bin` (override with `ELEVATOR_INSTALL_DIR`). Pin a specific version with `ELEVATOR_VERSION=5.0.2`. Repository releases use stable bare `X.Y.Z` tags; the module and CLI always share the same version.
+Downloads the right binary for your OS/arch from GitHub Releases, verifies its checksum, and installs it to `~/.local/bin` (override with `ELEVATOR_INSTALL_DIR`). Pin a specific version with `ELEVATOR_VERSION=5.1.0`. Repository releases use stable bare `X.Y.Z` tags; the module and CLI always share the same version.
 
 ### Build from Source
 

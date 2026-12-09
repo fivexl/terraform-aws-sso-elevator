@@ -2,14 +2,31 @@
 
 Notable changes to the Terraform module, the `elevator` CLI and the Lambda images, which share one version. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [5.1.0] - 2026-12-09
+
+### Added
+
+- `mention_approvers` (default `true`). Set it to `false` to post requests without @-mentioning approvers (#288). Elevator still looks the approvers up in Slack, so a request fails when none of them is found. Approver reminders are not scheduled.
+- `management_account_request_hint`: the message Slack and the CLI show when someone requests the management account from a delegated administrator deployment (#284). The management account is no longer offered in account lists there, since Identity Center refuses assignments in it.
+- A DynamoDB table named after `requester_lambda_name`. It stores the requester's deferred Slack events, without Slack tokens or response URLs (#290), and a lock per request message so only one click decides a request (#291).
 
 ### Changed
 
+- The Lambdas run on Python 3.15 (#294).
+- `lambda_timeout` defaults to `600` (was `30`). Every Identity Center wait ends 60 seconds before the timeout, and the revoke is scheduled before access is granted (#289).
+- A failed deferred run no longer sends Slack's verification token, response URLs or signature headers to the dead-letter topic (#290).
 - Approvers are no longer notified about a request after it is decided (#279). Its Slack thread gets new replies only for failures: "Granting access failed", "Nothing to revoke", and a reply when a requester's DM fails.
   - Granted and ended access go to the requester as a direct message with a link to the request, whatever their channel membership or `send_dm_if_user_not_in_channel`. If the DM fails, the Elevator replies in the thread and mentions the requester.
   - Replies to the person who clicked a button on an account or group request are ephemeral. They cover: already decided, discard failed, not allowed to approve, a request made before an Elevator upgrade, and an approver Slack could not look up.
   - Approver reminders stop once a click has started granting or decided the request, even when the request message still shows its buttons. The revoker gets `dynamodb:GetItem` on the requester table, limited to click lock items, and the `REQUESTER_TABLE_NAME` environment variable.
+- `lambda_architecture = "arm64"` is rejected at plan time with the pre-built images, which are x86_64 only (#297). Own images and zip builds now install arm64 wheels.
+
+### Fixed
+
+- An explicit `AllowSelfApproval = false` now also blocks the requester's own Approve click when another matching policy allows self-approval (#286).
+- The revoker gets `kms:Decrypt` on `config_bucket_kms_key_arn`, so it can read an encrypted approval configuration (#287).
+
+The module, CLI, and Lambda images ship as `5.1.0`. `ecr_repo_tag` defaults to `5.1.0`.
 
 ## [5.0.2] - 2026-12-03
 
