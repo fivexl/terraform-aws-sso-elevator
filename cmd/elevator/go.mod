@@ -22,7 +22,7 @@ go 1.24
 // (unlike e.g. rust-toolchain/dotnet-sdk, which Dependabot does support).
 // scripts/deps_ready.py reports the newest soaked patch release for this
 // line; bumping it is a manual release-time step.
-toolchain go1.27.1
+toolchain go1.27.4
 
 require (
 	github.com/aws/aws-sdk-go-v2 v1.47.0
