@@ -108,7 +108,7 @@ def test_requires_approval_without_approver_mentions(group_module, slack_client)
     posted = slack_client.chat_postMessage.call_args_list[0].kwargs
     assert posted["text"].startswith(":closed_lock_with_key: *Pending · group TestGroup")
     assert any(b["block_id"] == "buttons" for b in posted["blocks"])
-    assert _thread_replies(slack_client) == []
+    assert thread_replies(slack_client) == []
     mocks.schedule.schedule_discard_buttons_event.assert_called_once()
 
 
@@ -119,7 +119,7 @@ def test_requires_approval_without_approver_mentions_notes_missing_approvers(gro
     with patch.object(sh, "cfg", sh.cfg.model_copy(update={"mention_approvers": False})):
         _submit(group_module, slack_client, decision, approvers=([APPROVER_1], ["gone@example.com"]))
 
-    reply = _thread_replies(slack_client)[0]
+    reply = thread_replies(slack_client)[0]
     assert reply.startswith("Note: some approvers (gone@example.com) could not be found in Slack.")
     assert "<@" not in reply
 
@@ -133,7 +133,7 @@ def test_requires_approval_without_approver_mentions_still_fails_when_no_approve
 
     posted = slack_client.chat_postMessage.call_args_list[0].kwargs
     assert posted["text"].startswith(":x: *Failed · group TestGroup")
-    assert "None of the approvers" in _thread_replies(slack_client)[0]
+    assert "None of the approvers" in thread_replies(slack_client)[0]
     mocks.schedule.schedule_discard_buttons_event.assert_not_called()
 
 
