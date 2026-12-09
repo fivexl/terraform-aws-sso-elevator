@@ -50,8 +50,8 @@ oauth_config:
       # Read earlier request messages in the channel (public / private channel)
       - channels:history
       - groups:history
-      # Direct messages to requesters outside the channel (send_dm_if_user_not_in_channel):
-      # check channel membership (public / private channel) and send the DM
+      # Status DMs to requesters outside the channel (send_dm_if_user_not_in_channel): check
+      # channel membership (public / private channel). Granted and ended DMs need only chat:write
       - channels:read
       - groups:read
       - im:write

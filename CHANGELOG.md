@@ -2,6 +2,15 @@
 
 Notable changes to the Terraform module, the `elevator` CLI and the Lambda images, which share one version. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Changed
+
+- Approvers are no longer notified about a request after it is decided (#279). Its Slack thread gets new replies only for failures: "Granting access failed", "Nothing to revoke", and a reply when a requester's DM fails.
+  - Granted and ended access go to the requester as a direct message with a link to the request, whatever their channel membership or `send_dm_if_user_not_in_channel`. If the DM fails, the Elevator replies in the thread and mentions the requester.
+  - Replies to the person who clicked a button are ephemeral. They cover: already decided, discard failed, not allowed to approve, a request made before an Elevator upgrade, and an approver Slack could not look up.
+  - Approver reminders stop once a click has started granting or decided the request, even when the request message still shows its buttons. The revoker gets `dynamodb:GetItem` on the requester table, limited to click lock items, and the `REQUESTER_TABLE_NAME` environment variable.
+
 ## [5.0.2] - 2026-12-03
 
 ### Added

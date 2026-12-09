@@ -7,7 +7,6 @@ from mypy_boto3_scheduler import EventBridgeSchedulerClient
 from slack_bolt import Ack, BoltContext
 from slack_sdk import WebClient
 
-from slack_sdk.web.slack_response import SlackResponse
 
 import access_control
 import click_lock
@@ -130,7 +129,7 @@ def handle_request_for_group_access_submittion(
 
 
 @handle_errors
-def handle_group_button_click(payload: slack_helpers.ButtonClickedPayload, client: WebClient, context: BoltContext) -> SlackResponse | None:  # noqa: ARG001
+def handle_group_button_click(payload: slack_helpers.ButtonClickedPayload, client: WebClient, context: BoltContext) -> None:  # noqa: ARG001
     """Approve/Discard on a group request; main.handle_button_click routes here by the request's kind."""
     request: slack_helpers.RequestForGroupAccess = payload.request  # type: ignore # noqa: PGH003
     logger.info("Button click payload", extra={"payload": payload})
@@ -184,11 +183,8 @@ def handle_group_button_click(payload: slack_helpers.ButtonClickedPayload, clien
     logger.info("Decision on request was made", extra={"decision": decision.dict()})
 
     if not decision.permit:
-        return client.chat_postMessage(
-            channel=payload.channel_id,
-            text=f"<@{approver.id}> you can not approve this request",
-            thread_ts=payload.thread_ts,
-        )
+        slack_helpers.post_ephemeral(client, payload.channel_id, approver.id, slack_helpers.CANNOT_APPROVE_REPLY)
+        return None
 
     # One click at a time; see main.handle_button_click (#194 A2, #212).
     lock = click_lock.claim(client, payload.channel_id, payload.thread_ts, approver.id)

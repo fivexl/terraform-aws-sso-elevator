@@ -386,7 +386,7 @@ class GrantResult:
     provisioning: Identity Center was still creating the assignment at the deadline; every revoke is kept.
     unconfirmed: why the grant's outcome is unknown, None when it is known; every revoke of the same access is kept.
     replaced: the earlier revokes of the same access this grant deleted, so their requests show Extended.
-    warnings: what went wrong after a confirmed grant, for the request's thread."""
+    warnings: what went wrong after a confirmed grant, for the requester's notification."""
 
     ends_at: datetime.datetime
     provisioning: bool = False

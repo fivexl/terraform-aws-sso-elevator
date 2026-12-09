@@ -148,6 +148,15 @@ class Lock:
                 logger.exception(f"Could not release a click's claim: {e}", extra=self.where)
 
 
+def is_decided(channel_id: str, ts: str) -> bool:
+    """Read-only, for the revoker's reminders: whether a click took the request past its claim. A claim alone
+    is not a decision, since it can be abandoned. Raises when DynamoDB fails."""
+    item = dynamodb.get_item(TableName=config.get_config().requester_table_name, Key=Lock(channel_id, ts).key, ConsistentRead=True).get(
+        "Item", {}
+    )
+    return item.get("phase") in (_s(GRANTING), _s(DONE))
+
+
 def claim(client: WebClient, channel_id: str, ts: str, clicker_slack_id: str) -> Lock | None:
     """Takes the request for this click, or tells the clicker why not and returns None."""
     lock = Lock(channel_id, ts)
@@ -158,7 +167,7 @@ def claim(client: WebClient, channel_id: str, ts: str, clicker_slack_id: str) ->
         _ask_to_retry(client, lock, clicker_slack_id)
         return None
     if not won:
-        slack_helpers.post_thread_reply(client, channel_id, ts, slack_helpers.already_decided_reply(clicker_slack_id))
+        slack_helpers.post_ephemeral(client, channel_id, clicker_slack_id, slack_helpers.ALREADY_DECIDED_REPLY)
         return None
     # The lock alone misses a card the revoker expired, which takes no lock, and a stale takeover after a
     # Discard whose done write failed: a click queued behind either must not act on it.
@@ -177,7 +186,7 @@ def claim(client: WebClient, channel_id: str, ts: str, clicker_slack_id: str) ->
     if slack_helpers.shows_decision(message):
         logger.info("The request was decided before this click", extra=lock.where)
         lock.finish()
-        slack_helpers.post_thread_reply(client, channel_id, ts, slack_helpers.already_decided_reply(clicker_slack_id))
+        slack_helpers.post_ephemeral(client, channel_id, clicker_slack_id, slack_helpers.ALREADY_DECIDED_REPLY)
         return None
     return lock
 

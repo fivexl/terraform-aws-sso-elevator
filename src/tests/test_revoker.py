@@ -15,6 +15,26 @@ import entities
 import events
 import sso
 
+from .fake_dynamodb import FakeTable
+
+PERMALINK = "https://x.slack.com/archives/C1/p1001"
+
+
+def _slack(history: dict | None = None) -> MagicMock:
+    client = MagicMock()
+    client.chat_getPermalink.return_value = {"permalink": PERMALINK}
+    if history is not None:
+        client.conversations_history.return_value = history
+    return client
+
+
+def _ended_dm(text: str) -> dict:
+    return {"channel": "U_REQ", "text": f"{text}\n<{PERMALINK}|View request>"}
+
+
+def _posts(client: MagicMock) -> list[dict]:
+    return [c.kwargs for c in client.chat_postMessage.call_args_list]
+
 
 @pytest.fixture
 def revoker():
@@ -311,9 +331,9 @@ def _revoke_account(revoker, slack_client, revoke_event, post_update_to_slack=Tr
 
 # #238: access is already gone when the audit write fails, so the rest of the revocation still runs.
 @pytest.mark.parametrize("audit_error", [None, RuntimeError("s3 down")])
-def test_scheduled_revocation_ends_its_request_message_and_replies_in_thread(revoker, audit_error):
-    slack_client = MagicMock()
-    slack_client.conversations_history.return_value = {"messages": [APPROVED_MESSAGE]}
+def test_scheduled_revocation_ends_its_request_message_and_dms_the_requester(revoker, audit_error):
+    """#279: nothing goes in the thread, so its approvers are not notified."""
+    slack_client = _slack({"messages": [APPROVED_MESSAGE]})
 
     mocks = _revoke_account(revoker, slack_client, _revoke_event(), post_update_to_slack=False, audit_error=audit_error)
 
@@ -324,9 +344,35 @@ def test_scheduled_revocation_ends_its_request_message_and_replies_in_thread(rev
     assert [b["block_id"] for b in update["blocks"]] == ["title", "reason", "status", "source"]
     status = update["blocks"][2]["elements"][0]["text"]
     assert status.startswith("Approved by <@U_APP> · access ended at <!date^")
-    slack_client.chat_postMessage.assert_called_once_with(
-        channel="C1", thread_ts="100.1", text="Access ended: ReadOnly removed from aft #222222222222"
-    )
+    assert _posts(slack_client) == [_ended_dm("Access ended: ReadOnly removed from aft #222222222222")]
+
+
+def test_scheduled_revocation_falls_back_to_a_thread_reply_when_the_dm_fails(revoker):
+    slack_client = _slack({"messages": [APPROVED_MESSAGE]})
+
+    def _post(**kwargs) -> None:  # noqa: ANN003
+        if kwargs["channel"] == "U_REQ":
+            raise RuntimeError("user_disabled")
+
+    slack_client.chat_postMessage.side_effect = _post
+
+    _revoke_account(revoker, slack_client, _revoke_event(), post_update_to_slack=False)
+
+    assert _posts(slack_client)[1:] == [
+        {"channel": "C1", "thread_ts": "100.1", "text": "<@U_REQ> Access ended: ReadOnly removed from aft #222222222222"}
+    ]
+
+
+def test_scheduled_revocation_dms_the_requester_when_the_card_update_fails(revoker):
+    slack_client = _slack({"messages": [APPROVED_MESSAGE]})
+    slack_client.chat_update.side_effect = RuntimeError("ratelimited")
+
+    _revoke_account(revoker, slack_client, _revoke_event())
+
+    assert _posts(slack_client) == [
+        _ended_dm("Access ended: ReadOnly removed from aft #222222222222"),
+        {"channel": "C1", "text": ":broom: Revoked untracked access · ReadOnly → aft #222222222222 for <@U_REQ>"},
+    ]
 
 
 @pytest.mark.parametrize(
@@ -337,15 +383,17 @@ def test_scheduled_revocation_ends_its_request_message_and_replies_in_thread(rev
     ],
 )
 def test_scheduled_revocation_falls_back_to_a_standalone_notice(revoker, revoke_event, history):
-    slack_client = MagicMock()
-    slack_client.conversations_history.return_value = history
+    """A deleted request message still gets the requester their DM; an event without one has no request to link."""
+    slack_client = _slack(history)
 
     _revoke_account(revoker, slack_client, revoke_event)
 
     slack_client.chat_update.assert_not_called()
-    slack_client.chat_postMessage.assert_called_once_with(
-        channel="C1", text=":broom: Revoked untracked access · ReadOnly → aft #222222222222 for <@U_REQ>"
-    )
+    dms = [_ended_dm("Access ended: ReadOnly removed from aft #222222222222")] if revoke_event.message_ts else []
+    assert _posts(slack_client) == [
+        *dms,
+        {"channel": "C1", "text": ":broom: Revoked untracked access · ReadOnly → aft #222222222222 for <@U_REQ>"},
+    ]
 
 
 @pytest.mark.parametrize(
@@ -386,8 +434,7 @@ def test_scheduled_revocation_never_fails_on_slack_errors(revoker):
 
 @pytest.mark.parametrize("audit_error", [None, RuntimeError("s3 down")])
 def test_scheduled_group_revocation_ends_its_request_message(revoker, audit_error):
-    slack_client = MagicMock()
-    slack_client.conversations_history.return_value = {"messages": [APPROVED_MESSAGE]}
+    slack_client = _slack({"messages": [APPROVED_MESSAGE]})
     with (
         patch.object(revoker.sso, "get_group_membership_id", return_value="m-1"),
         patch.object(revoker.sso, "remove_user_from_group") as mock_remove,
@@ -406,7 +453,7 @@ def test_scheduled_group_revocation_ends_its_request_message(revoker, audit_erro
     assert mock_remove.call_args.args[1] == "m-1"
     assert mock_log_operation.call_args.kwargs["audit_entry"].request_source == "slack"
     assert slack_client.chat_update.call_args.kwargs["text"] == ":lock: *Ended · group admins for* <@U_REQ>"
-    slack_client.chat_postMessage.assert_called_once_with(channel="C1", thread_ts="100.1", text="Access ended: removed from group admins")
+    assert _posts(slack_client) == [_ended_dm("Access ended: removed from group admins")]
 
 
 def test_scheduled_group_revocation_reraises_other_membership_errors(revoker):
@@ -475,6 +522,7 @@ def test_approvers_renotification_skips_a_message_without_blocks(revoker):
     )
 
     with (
+        patch.object(revoker.click_lock, "is_decided", return_value=False),
         patch.object(revoker.schedule, "delete_schedule"),
         patch.object(revoker.schedule, "schedule_approver_notification_event") as mock_next,
     ):
@@ -482,6 +530,60 @@ def test_approvers_renotification_skips_a_message_without_blocks(revoker):
 
     slack_client.chat_postMessage.assert_not_called()
     mock_next.assert_not_called()
+
+
+def _remind(revoker, slack_client: MagicMock, table: FakeTable) -> SimpleNamespace:  # noqa: ANN001
+    event = events.ApproverNotificationEvent(
+        action="approvers_renotification", schedule_name="s", time_stamp="1", channel_id="C1", time_to_wait_in_seconds=60
+    )
+    with (
+        patch.object(revoker.click_lock, "dynamodb", table),
+        patch.object(revoker.schedule, "delete_schedule") as mock_delete,
+        patch.object(revoker.schedule, "schedule_approver_notification_event") as mock_next,
+    ):
+        revoker.handle_approvers_renotification_event(event=event, slack_client=slack_client, scheduler_client=MagicMock())
+    return SimpleNamespace(delete_schedule=mock_delete, next=mock_next)
+
+
+@pytest.mark.parametrize(("phase", "reminds"), [(None, True), ("claimed", True), ("granting", False), ("done", False)])
+def test_approvers_renotification_checks_the_click_lock(revoker, phase, reminds):
+    """#279: a card whose update failed after a decision still shows its buttons; the lock stops the reminder.
+    A claim alone can be abandoned and taken again, so it still reminds."""
+    table = FakeTable()
+    if phase:
+        table.items["request#C1#1"] = {"pk": {"S": "request#C1#1"}, "phase": {"S": phase}}
+    slack_client = _slack({"messages": [_pending_request_message(revoker, group=False)]})
+
+    run = _remind(revoker, slack_client, table)
+
+    assert table.gets[0]["ConsistentRead"] is True
+    run.delete_schedule.assert_called_once_with(ANY, "s")
+    if reminds:
+        (post,) = _posts(slack_client)
+        assert post["thread_ts"] == "1"
+        assert post["text"].startswith("The request is still awaiting approval.")
+        run.next.assert_called_once()
+    else:
+        slack_client.chat_postMessage.assert_not_called()
+        run.next.assert_not_called()
+
+
+def test_approvers_renotification_keeps_its_schedule_when_the_click_lock_cannot_be_read(revoker):
+    """The error is raised for the async retry, so the schedule must still be there."""
+    table = FakeTable()
+    table.get_item = MagicMock(side_effect=botocore.exceptions.ClientError({"Error": {"Code": "InternalServerError"}}, "GetItem"))
+    slack_client = _slack({"messages": [_pending_request_message(revoker, group=False)]})
+
+    with (
+        patch.object(revoker.schedule, "delete_schedule") as mock_delete,
+        patch.object(revoker.logger, "exception") as log,
+        pytest.raises(botocore.exceptions.ClientError),
+    ):
+        _remind(revoker, slack_client, table)
+
+    log.assert_called_once()
+    mock_delete.assert_not_called()
+    slack_client.chat_postMessage.assert_not_called()
 
 
 def _pending_request_message(revoker, group: bool) -> dict:  # noqa: ANN001
@@ -798,8 +900,7 @@ def test_rescheduled_revoke_finds_nothing_once_the_creation_failed(revoker):
 
 @pytest.mark.parametrize(("state_word", "ends"), [("Approved", True), ("Failed", False), ("Unconfirmed", False)])
 def test_revoke_of_absent_access_audits_it_and_ends_only_an_approved_request(revoker, state_word, ends):
-    slack_client = MagicMock()
-    slack_client.conversations_history.return_value = {"messages": [_request_message(state_word)]}
+    slack_client = _slack({"messages": [_request_message(state_word)]})
 
     with patch.object(revoker.s3, "log_operation_best_effort") as mock_log:
         mocks = _revoke_account(revoker, slack_client, _revoke_event(), exists=False)
@@ -808,13 +909,16 @@ def test_revoke_of_absent_access_audits_it_and_ends_only_an_approved_request(rev
     mocks.delete_schedule.assert_called_once_with(ANY, "s")
     entry = mock_log.call_args.args[0]
     assert (entry.operation_type, entry.error_message, entry.request_id) == ("revoke", "assignment not found at revoke time", "NA")
-    replies = [c.kwargs["text"] for c in slack_client.chat_postMessage.call_args_list]
     if ends:
         assert slack_client.chat_update.call_args.kwargs["text"].startswith(":lock: *Ended")
-        assert replies == ["Access ended: ReadOnly removed from aft #222222222222 (it was already gone at revoke time)"]
+        assert _posts(slack_client) == [
+            _ended_dm("Access ended: ReadOnly removed from aft #222222222222 (it was already gone at revoke time)")
+        ]
     else:
         slack_client.chat_update.assert_not_called()
-        assert replies == ["Nothing to revoke: the access was not found at revoke time."]
+        assert _posts(slack_client) == [
+            {"channel": "C1", "thread_ts": "100.1", "text": "Nothing to revoke: the access was not found at revoke time."}
+        ]
 
 
 def test_group_revoke_of_absent_membership_audits_it_and_deletes_its_schedule(revoker):

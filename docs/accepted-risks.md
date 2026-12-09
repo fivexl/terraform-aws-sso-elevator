@@ -99,8 +99,8 @@ Known weaknesses we chose not to fix, and why. Report anything not listed here a
 - **Why accepted.** Blocking grants or expiry on S3 would turn an S3 incident into an access
   incident: grants stop, or access outlives its expiry.
 - **Mitigation.** Each lost entry is written in full to the Lambda's CloudWatch logs, which are
-  then the record. A grant whose audit write failed shows a warning in its Slack thread and, when
-  S3 accepts it, an `incomplete` entry.
+  then the record. A grant whose audit write failed shows a warning in the requester's grant
+  message and, when S3 accepts it, an `incomplete` entry.
 
 ### An Extension Requested Near Expiry Can End Access Early
 

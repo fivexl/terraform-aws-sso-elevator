@@ -715,14 +715,14 @@ app.shortcut("request_for_group_membership")(
 
 
 @handle_errors
-def handle_button_click(body: dict, client: WebClient, context: BoltContext) -> SlackResponse | None:  # noqa: ARG001, PLR0911, PLR0912, PLR0915
+def handle_button_click(body: dict, client: WebClient, context: BoltContext) -> None:  # noqa: ARG001, PLR0911, PLR0912, PLR0915
     logger.info("Handling button click")
     try:
         payload = slack_helpers.ButtonClickedPayload.model_validate(body)
     except ValidationError as e:
         logger.warning(f"Button value is not a request, treating the message as pre-upgrade: {e}")
         message, channel_id = body["message"], body["channel"]["id"]
-        slack_helpers.post_thread_reply(client, channel_id, message["ts"], slack_helpers.OLD_REQUEST_REPLY)
+        slack_helpers.post_ephemeral(client, channel_id, body["user"]["id"], slack_helpers.OLD_REQUEST_REPLY)
         # Expiry can be disabled, so the old buttons might otherwise stay forever.
         slack_helpers.strip_buttons(client, channel_id, message)
         return None
@@ -736,13 +736,15 @@ def handle_button_click(body: dict, client: WebClient, context: BoltContext) -> 
         approver = slack_helpers.get_user(client, id=payload.approver_slack_id)
     except Exception as e:
         logger.warning(f"Failed to get approver user info: {e}")
-        return client.chat_postMessage(
-            channel=payload.channel_id,
-            text=f"""Unable to process this approval - approver information could not be retrieved.
+        slack_helpers.post_ephemeral(
+            client,
+            payload.channel_id,
+            payload.approver_slack_id,
+            f"""Unable to process this approval - approver information could not be retrieved.
             This may happen if the approver <@{payload.approver_slack_id}> is from a different Slack workspace.
             Please check the module configuration.""",
-            thread_ts=payload.thread_ts,
         )
+        return None
     requester = slack_helpers.get_user(client, id=request.requester_slack_id)
     dm_requester = slack_helpers.should_dm(client, requester.id)
     card = slack_helpers.RequestCard.from_message(payload.message, slack_helpers.request_subject(request), requester.id)
@@ -801,11 +803,8 @@ def handle_button_click(body: dict, client: WebClient, context: BoltContext) -> 
     logger.info("Decision on request was made", extra={"decision": decision.dict()})
 
     if not decision.permit:
-        return client.chat_postMessage(
-            channel=payload.channel_id,
-            text=f"<@{approver.id}> you can not approve this request",
-            thread_ts=payload.thread_ts,
-        )
+        slack_helpers.post_ephemeral(client, payload.channel_id, approver.id, slack_helpers.CANNOT_APPROVE_REPLY)
+        return None
 
     # A click already past the buttons stops here while another holds the request (#212). Buttons
     # still go before the grant runs (#194 A2); a crash after that leaves the requester to resubmit.

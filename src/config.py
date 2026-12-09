@@ -204,7 +204,7 @@ class Config(BaseSettings):
     requester_function_name: str = ""
     requester_alias_name: str = ""
 
-    # The requester's DynamoDB table (dynamodb.tf). Only the requester sets it.
+    # The requester's DynamoDB table (dynamodb.tf). The revoker reads only its click locks, for reminders.
     requester_table_name: str = ""
     # The requester's Lambda timeout (lambda_timeout), after which click_lock treats a claim as abandoned.
     # Python's Lambda context does not expose it. Unset errs long: Lambda's 900 s maximum.

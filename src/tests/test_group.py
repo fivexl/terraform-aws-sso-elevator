@@ -65,6 +65,15 @@ def _thread_replies(client: MagicMock) -> list[str]:
     return [c.kwargs["text"] for c in client.chat_postMessage.call_args_list if c.kwargs.get("thread_ts")]
 
 
+def _requester_dms(client: MagicMock) -> list[str]:
+    """The requester is in the channel (slack_client), and still gets the outcome by DM (#279)."""
+    return [c.kwargs["text"] for c in client.chat_postMessage.call_args_list if c.kwargs["channel"] == REQUESTER.id]
+
+
+def _ephemerals(client: MagicMock) -> list[tuple[str, str]]:
+    return [(c.kwargs["user"], c.kwargs["text"]) for c in client.chat_postEphemeral.call_args_list]
+
+
 def _submit(group_module, client, decision, approvers=([], []), execute=None, reason="need access", group=GROUP):  # noqa: ANN001, ANN202, PLR0913
     sh = group_module.slack_helpers
     request = sh.RequestForGroupAccess(
@@ -170,7 +179,8 @@ def test_group_self_approval_is_shown_as_auto_approved_after_the_grant(group_mod
 
     assert slack_client.chat_postMessage.call_args_list[0].kwargs["text"].startswith(":hourglass_flowing_sand: *Processing")
     assert slack_client.chat_update.call_args.kwargs["text"] == ":white_check_mark: *Auto-approved · group TestGroup for* <@U_REQ>"
-    assert _thread_replies(slack_client)[0].startswith("<@U_REQ> access granted, ends at")
+    assert _requester_dms(slack_client)[0].startswith("group TestGroup: access granted, ends at")
+    assert _thread_replies(slack_client) == []
 
 
 def test_group_submission_reflects_a_grant_failure_and_does_not_claim_success(group_module, slack_client):
@@ -276,7 +286,11 @@ def test_group_button_click_strips_buttons_then_shows_approved(group_module, sla
 
     assert slack_client.chat_update.call_count == 2  # noqa: PLR2004
     assert slack_client.chat_update.call_args.kwargs["text"] == ":white_check_mark: *Approved · group TestGroup for* <@U_REQ>"
-    assert _thread_replies(slack_client)[0].startswith("<@U_REQ> access granted")
+    (dm,) = _requester_dms(slack_client)
+    assert dm.startswith("group TestGroup: access granted")
+    assert "You are receiving this" not in dm
+    assert _thread_replies(slack_client) == []
+    assert _ephemerals(slack_client) == []
 
 
 def test_group_button_click_reflects_a_grant_failure(group_module, slack_client):
@@ -294,7 +308,7 @@ def test_group_button_click_reflects_a_grant_failure(group_module, slack_client)
 
 
 def test_group_button_click_shows_an_audit_write_failure_as_approved_with_a_warning(group_module, slack_client):
-    """#238: the membership is live and scheduled; only the thread flags the missing audit record."""
+    """#238: the membership is live and scheduled; only the requester's DM flags the missing audit record."""
 
     def _audit_failed(**_kwargs):  # noqa: ANN202, ANN003
         return access_control.GrantResult(ends_at=_granted().ends_at, warnings=["the audit record could not be written: s3 down"])
@@ -302,9 +316,10 @@ def test_group_button_click_shows_an_audit_write_failure_as_approved_with_a_warn
     _click(group_module, slack_client, _payload(group_module), execute=_audit_failed)
 
     assert slack_client.chat_update.call_args.kwargs["text"] == ":white_check_mark: *Approved · group TestGroup for* <@U_REQ>"
-    reply = _thread_replies(slack_client)[0]
-    assert reply.startswith("<@U_REQ> access granted, ends at <!date^")
-    assert reply.endswith("but the audit record could not be written: s3 down")
+    dm = _requester_dms(slack_client)[0]
+    assert dm.startswith("group TestGroup: access granted, ends at <!date^")
+    assert "but the audit record could not be written: s3 down\n" in dm
+    assert _thread_replies(slack_client) == []
     assert not any("unexpected error" in (c.kwargs.get("text") or "") for c in slack_client.chat_postMessage.call_args_list)
 
 
@@ -321,7 +336,8 @@ def test_group_button_click_shows_an_unconfirmed_grant_on_the_card(group_module,
     _click(group_module, slack_client, _payload(group_module), execute=_unconfirmed)
 
     assert slack_client.chat_update.call_args.kwargs["text"].startswith(":warning: *Unconfirmed · group TestGroup")
-    assert "could not confirm whether access was granted: ConflictException" in _thread_replies(slack_client)[0]
+    assert "could not confirm whether access was granted: ConflictException" in _requester_dms(slack_client)[0]
+    assert _thread_replies(slack_client) == []
 
 
 @pytest.fixture
@@ -353,7 +369,8 @@ def test_group_approve_racing_approve_grants_once(group_module, slack_client, lo
 
     first_exec.assert_called_once()
     second_exec.assert_not_called()
-    assert _thread_replies(slack_client)[0] == group_module.slack_helpers.already_decided_reply(APPROVER_1.id)
+    assert _ephemerals(slack_client) == [(APPROVER_1.id, group_module.slack_helpers.ALREADY_DECIDED_REPLY)]
+    assert _thread_replies(slack_client) == []
     assert slack_client.chat_update.call_args.kwargs["text"].startswith(":white_check_mark: *Approved")
     assert [i["phase"]["S"] for i in lock_table.items.values()] == ["done"]
 
@@ -363,7 +380,8 @@ def test_group_discard_while_approve_grants_is_refused(group_module, slack_clien
 
     assert slack_client.chat_update.call_args.kwargs["text"].startswith(":white_check_mark: *Approved")
     assert not any((c.kwargs.get("text") or "").startswith(":wastebasket:") for c in slack_client.chat_update.call_args_list)
-    assert group_module.slack_helpers.already_decided_reply(APPROVER_1.id) in _thread_replies(slack_client)
+    assert _ephemerals(slack_client) == [(APPROVER_1.id, group_module.slack_helpers.ALREADY_DECIDED_REPLY)]
+    assert _thread_replies(slack_client) == []
     assert [i["phase"]["S"] for i in lock_table.items.values()] == ["done"]
 
 
@@ -373,7 +391,8 @@ def test_group_approve_while_discard_runs_is_refused(group_module, slack_client,
     approve_exec.assert_not_called()
     assert slack_client.chat_update.call_count == 1
     assert slack_client.chat_update.call_args.kwargs["text"].startswith(":wastebasket: *Discarded")
-    assert _thread_replies(slack_client) == [group_module.slack_helpers.already_decided_reply(APPROVER_1.id)]
+    assert _ephemerals(slack_client) == [(APPROVER_1.id, group_module.slack_helpers.ALREADY_DECIDED_REPLY)]
+    assert _thread_replies(slack_client) == []
     assert [i["phase"]["S"] for i in lock_table.items.values()] == ["done"]
 
 
@@ -384,7 +403,8 @@ def test_group_approve_queued_after_a_discard_is_refused(group_module, slack_cli
 
     mock_exec.assert_not_called()
     assert slack_client.chat_update.call_count == 1  # Discarded only
-    assert _thread_replies(slack_client) == [group_module.slack_helpers.already_decided_reply(APPROVER_1.id)]
+    assert _ephemerals(slack_client) == [(APPROVER_1.id, group_module.slack_helpers.ALREADY_DECIDED_REPLY)]
+    assert _thread_replies(slack_client) == []
     assert [i["phase"]["S"] for i in lock_table.items.values()] == ["done"]
 
 
@@ -496,8 +516,8 @@ def test_group_button_click_discard_that_fails_to_show_tells_the_approver_not_th
 
     _click(group_module, slack_client, _payload(group_module, entities.ApproverAction.Discard))
 
-    assert _thread_replies(slack_client) == ["<@U_APP1> the discard did not go through, please try again."]
-    assert not any(c.kwargs["channel"] == REQUESTER.id for c in slack_client.chat_postMessage.call_args_list)
+    assert _ephemerals(slack_client) == [(APPROVER_1.id, "The discard did not go through, please try again.")]
+    slack_client.chat_postMessage.assert_not_called()
 
 
 def test_group_button_click_discard_logs_a_declined_audit_entry_after_removing_buttons(group_module, slack_client):
@@ -535,7 +555,8 @@ def test_group_button_click_not_permitted_writes_no_audit_entry(group_module, sl
     with patch.object(group_module.s3, "log_operation") as mock_log_operation:
         _click(group_module, slack_client, _payload(group_module), decide=lambda **_: not_permitted)
 
-    assert any("can not approve" in (c.kwargs.get("text") or "") for c in slack_client.chat_postMessage.call_args_list)
+    assert _ephemerals(slack_client) == [(APPROVER_1.id, "You can not approve this request")]
+    slack_client.chat_postMessage.assert_not_called()
     mock_log_operation.assert_not_called()
 
 
@@ -553,7 +574,8 @@ def test_group_click_on_an_expired_request_grants_nothing(group_module, slack_cl
     _click(group_module, slack_client, _payload(group_module)).assert_not_called()
 
     slack_client.chat_update.assert_not_called()
-    assert _thread_replies(slack_client) == [sh.already_decided_reply(APPROVER_1.id)]
+    assert _ephemerals(slack_client) == [(APPROVER_1.id, group_module.slack_helpers.ALREADY_DECIDED_REPLY)]
+    assert _thread_replies(slack_client) == []
     assert [i["phase"]["S"] for i in lock_table.items.values()] == ["done"]
 
 
@@ -568,10 +590,8 @@ def test_group_click_holds_the_request_until_its_failure_is_shown(group_module, 
     _click(group_module, slack_client, _payload(group_module), execute=_user_not_found, granting=False)
 
     seconds[0].assert_not_called()
-    assert _thread_replies(slack_client) == [
-        group_module.slack_helpers.already_decided_reply(APPROVER_1.id),
-        "Granting access failed: user not found",
-    ]
+    assert _ephemerals(slack_client) == [(APPROVER_1.id, group_module.slack_helpers.ALREADY_DECIDED_REPLY)]
+    assert _thread_replies(slack_client) == ["Granting access failed: user not found"]
     assert lock_table.items == {}
 
 
@@ -592,7 +612,8 @@ def test_group_click_taking_over_a_discard_whose_done_writes_failed_grants_nothi
 
     _click(group_module, slack_client, _payload(group_module)).assert_not_called()
 
-    assert _thread_replies(slack_client) == [group_module.slack_helpers.already_decided_reply(APPROVER_1.id)]
+    assert _ephemerals(slack_client) == [(APPROVER_1.id, group_module.slack_helpers.ALREADY_DECIDED_REPLY)]
+    assert _thread_replies(slack_client) == []
     (approve,) = lock_table.items.values()
     assert approve["owner"] != discard["owner"]  # taken over, then closed
     assert approve["phase"]["S"] == "done"
