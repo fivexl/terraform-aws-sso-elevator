@@ -27,7 +27,7 @@ This guide takes a 4.x deployment to 5.0.0. For what is new, see the [changelog]
 | Slack messages are redesigned, and the request now lives in the buttons. Approve or Discard on a request posted before the upgrade replies "This request was made before an Elevator upgrade — please request again" and removes the buttons. Access granted before the upgrade is still revoked on schedule, but its message is not updated; the revoker posts a standalone line instead. | Anyone with pending requests at upgrade time. | Approve or discard pending requests before the apply, or ask requesters to request again. |
 | A Slack-route POST without the `X-Slack-Signature` or `X-Slack-Request-Timestamp` header gets `400` from API Gateway, and the Lambda does not run. Before, the Lambda answered `401`. | Anyone with uptime checks or alerts on that response. | Update them. |
 | Audit entries: new `operation_type` values `declined` and `incomplete`, new fields `decision_reason` and `error_message`, and `version` is now `2` (null on older records). | Anyone who queries the audit bucket. | Run the `ALTER TABLE` in [docs/audit.md](docs/audit.md) on an existing Athena table. Make sure consumers accept the new operation types. |
-| SnapStart is on for the requester by default (`snap_start = true`). The apply fails where Lambda does not offer SnapStart for Python 3.14 in the region and package type. | Deployments in such a region. | Set `snap_start = false` there. |
+| SnapStart is on for the requester by default (`snap_start = true`). The apply fails where Lambda does not offer SnapStart for the Python runtime in the region and package type. | Deployments in such a region. | Set `snap_start = false` there. |
 
 **From a release before 4.4.3**, these 4.4.x changes also apply:
 
@@ -38,7 +38,7 @@ This guide takes a 4.x deployment to 5.0.0. For what is new, see the [changelog]
 
 Nothing in this section touches the running deployment.
 
-1. **SnapStart.** `snap_start` is on by default. Lambda does not offer SnapStart in every region and for every package type, and the apply fails where it is missing. Check [Lambda SnapStart](https://docs.aws.amazon.com/lambda/latest/dg/snapstart.html) for Python 3.14 in your region and your package type: container image (`use_pre_created_image = true`, the default) or zip. Where it is not offered, set `snap_start = false`.
+1. **SnapStart.** `snap_start` is on by default. Lambda does not offer SnapStart in every region and for every package type, and the apply fails where it is missing. Check [Lambda SnapStart](https://docs.aws.amazon.com/lambda/latest/dg/snapstart.html) for the module's Python runtime (`python_version` in `locals.tf`) in your region and your package type: container image (`use_pre_created_image = true`, the default) or zip. Where it is not offered, set `snap_start = false`.
 2. **Image.** If you leave `ecr_repo_tag` unset, the module uses the image built for its own release. If you pin `ecr_repo_tag` or host images yourself (`ecr_repo_name`, `ecr_owner_account_id`), point it at a 5.x image. With `use_pre_created_image = false` the module builds from source and needs nothing here.
 3. **Organization.** Skip this if you set `enable_access_requester_cli = false`. Otherwise check that the deployment account is in an AWS Organization and that the principal running Terraform has the Organizations read permissions in [docs/cli.md](docs/cli.md).
 4. **Old logs.** If you need the HTTP API's access logs, export them now. The apply deletes the log group; the plan shows it as destroyed under `module.http_api`.

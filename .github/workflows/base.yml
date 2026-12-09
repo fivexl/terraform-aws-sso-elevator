@@ -22,7 +22,7 @@ jobs:
       - name: Setup Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.14"
+          python-version: "3.15"
 
       # Same uv as src/docker/Dockerfile* and pyproject `required-version`;
       # older uv silently ignores `[tool.uv] exclude-newer`.
@@ -129,7 +129,7 @@ jobs:
 
   #     - uses: actions/setup-python@v4
   #       with:
-  #         python-version: '3.14'
+  #         python-version: '3.15'
 
   #     - name: Terraform-local installation
   #       run: pip3 install terraform-local==0.16.1

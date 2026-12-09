@@ -5,7 +5,7 @@ description = ""
 authors = [
     {name = "FivexL Consuling Services", email = "open.source@fivexl.io"}
 ]
-requires-python = ">=3.14"
+requires-python = ">=3.15"
 dependencies = [
     "boto3-stubs[identitystore,organizations,s3,scheduler,ssm,sso-admin,events]>=1.26.134",
     "pydantic[email]>=1.10.13",
@@ -60,8 +60,8 @@ exclude = [
 
 line-length = 140
 
-# Assume Python 3.14.
-target-version = "py314"
+# Assume Python 3.15.
+target-version = "py315"
 
 [tool.ruff.lint]
 select = [
@@ -103,7 +103,7 @@ ignore = [
   "PLC0415",
   # Stable since ruff 0.16; the existing handlers take many positional args by design.
   "PLR0917",
-  # Python 3.14 defers annotations, so ruff would move annotation-only imports under TYPE_CHECKING.
+  # Python 3.14+ defers annotations, so ruff would move annotation-only imports under TYPE_CHECKING.
   # Pydantic and other libraries still resolve annotations at runtime; keep those imports real.
   "TC001", "TC002", "TC003",
 ]
