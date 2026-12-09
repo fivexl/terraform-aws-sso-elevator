@@ -379,13 +379,19 @@ EOT
 }
 
 variable "lambda_architecture" {
-  description = "The instruction set architecture for Lambda functions. Valid values are 'x86_64' or 'arm64'. Use 'arm64' for better price/performance on Graviton2."
+  description = "The instruction set architecture for Lambda functions. Valid values are 'x86_64' or 'arm64'. The pre-built images are x86_64 only: 'arm64' needs use_pre_created_image = false or your own images (ecr_owner_account_id)."
   type        = string
   default     = "x86_64"
 
   validation {
     condition     = contains(["x86_64", "arm64"], var.lambda_architecture)
     error_message = "lambda_architecture must be either 'x86_64' or 'arm64'"
+  }
+
+  # 222341826240 is ecr_owner_account_id's default: FivexL's pre-built images, published for x86_64 only.
+  validation {
+    condition     = !(var.lambda_architecture == "arm64" && var.use_pre_created_image && var.ecr_owner_account_id == "222341826240")
+    error_message = "The pre-built images are x86_64 only. With lambda_architecture = \"arm64\", set use_pre_created_image = false or point ecr_owner_account_id at your own arm64 images: https://github.com/fivexl/terraform-aws-sso-elevator/blob/main/docs/deployment.md#lambda-images"
   }
 }
 
