@@ -149,6 +149,17 @@ def test_requires_approval_does_not_mention_silent_approvers(group_module, slack
     mocks.schedule.schedule_approver_notification_event.assert_called_once()
 
 
+def test_requires_approval_matches_silent_approvers_whatever_the_slack_email_case(group_module, slack_client):
+    decision = _decision(
+        access_control.DecisionReason.RequiresApproval, approvers=frozenset(["approver1@example.com", "approver2@example.com"])
+    ).model_copy(update={"silent_approvers": frozenset(["approver2@example.com"])})
+    approver_2_mixed_case = APPROVER_2.model_copy(update={"email": "Approver2@Example.com"})
+
+    _submit(group_module, slack_client, decision, approvers=([APPROVER_1, approver_2_mixed_case], []))
+
+    assert thread_replies(slack_client) == ["<@U_APP1>: waiting for your approval"]
+
+
 def test_requires_approval_with_only_silent_approvers_waits_without_mentions(group_module, slack_client):
     decision = _decision(access_control.DecisionReason.RequiresApproval, approvers=frozenset(["approver1@example.com"])).model_copy(
         update={"silent_approvers": frozenset(["approver1@example.com"])}

@@ -2052,6 +2052,14 @@ def test_an_approver_notified_by_any_matching_statement_is_not_silent():
     assert decision.silent_approvers == frozenset(["silent@example.com"])
 
 
+def test_silent_approvers_stay_silent_when_the_requester_is_the_only_other_approver():
+    decision = _silent_decision(_silent_statement(["approver@example.com"], ["silent@example.com"]), requester="approver@example.com")
+
+    assert decision.reason == DecisionReason.RequiresApproval
+    assert decision.approvers == frozenset(["silent@example.com"])
+    assert decision.silent_approvers == frozenset(["silent@example.com"])
+
+
 def test_only_silent_approvers_still_require_approval():
     decision = _silent_decision(_silent_statement([], ["silent@example.com"]))
 

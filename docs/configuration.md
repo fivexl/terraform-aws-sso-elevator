@@ -75,10 +75,10 @@ For a request, the Elevator collects every statement that matches it (the accoun
 
 1. **Explicit deny.** Two separate controls. If any of those statements sets `ApprovalIsNotRequired = false`, no statement's `ApprovalIsNotRequired = true` takes effect; self-approval still can. If any statement sets `AllowSelfApproval = false` and lists the requester in its `Approvers`, no statement's `AllowSelfApproval = true` takes effect for that requester; `ApprovalIsNotRequired = true` still can.
 2. **Automatic approval.** Otherwise access is granted at once if a statement sets `ApprovalIsNotRequired = true`, or sets `AllowSelfApproval = true` and lists the requester in its `Approvers`.
-3. **Approvers.** Otherwise the approvers are the union of `Approvers` across all those statements, minus the requester. A statement covering all accounts adds its approvers to every request, even where a narrower statement exists.
+3. **Approvers.** Otherwise the approvers are the union of `Approvers` and `SilentApprovers` across all those statements, minus the requester. A statement covering all accounts adds its approvers to every request, even where a narrower statement exists.
 4. **Nobody can approve.** If that set is empty, the request fails with "Nobody can approve this request." This is what happens when the requester is the only approver and self-approval is not allowed. If no statement matches, the request fails with "No statement in the configuration covers this request."
 
-The same explicit deny applies when someone clicks Approve. The click counts if the clicker is in the `Approvers` of any matching statement. For a click on their own request, that statement must also set `AllowSelfApproval = true`, and no matching statement may set `AllowSelfApproval = false` while listing them in its `Approvers`.
+The same explicit deny applies when someone clicks Approve. The click counts if the clicker is in the `Approvers` or `SilentApprovers` of any matching statement. For a click on their own request, that statement must also set `AllowSelfApproval = true`, and no matching statement may set `AllowSelfApproval = false` while listing them in its `Approvers`.
 
 The diagram below shows steps 1-4. It predates `AllowedGroups`/`AllowedUsers`: statements the requester may not use are dropped before its first step.
 
@@ -167,7 +167,7 @@ To keep only some approvers quiet, list them in a statement's `SilentApprovers` 
 
 - Silent approvers count as `Approvers` for every other rule, including `AllowSelfApproval`.
 - When several statements match a request, the Elevator mentions an approver if any matching statement lists them in `Approvers`.
-- When all approvers of a request are silent, the request waits in the channel with no mentions and no approver reminders.
+- The Elevator never mentions silent approvers. When it has no other approver to mention, the request waits in the channel with no mentions and no approver reminders. This happens when all approvers are silent, when the only other approver is the requester, or when none of the others is in Slack. To make sure that the Elevator always notifies someone, list at least two people in `Approvers`.
 
 ## Direct Messages to Requesters
 
