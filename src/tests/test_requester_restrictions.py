@@ -107,7 +107,19 @@ class TestConfigParsing:
         assert st.approvers == frozenset(["approver@test.com", "silent@test.com"])
         assert st.silent_approvers == frozenset(["silent@test.com"])
 
-    def test_parse_statement_accepts_single_string_values(self):
+    def test_parse_statement_approvers_win_over_silent_approvers(self):
+        st = config.parse_statement(
+            {
+                "ResourceType": "Account",
+                "Resource": ["111111111111"],
+                "PermissionSet": "AdministratorAccess",
+                "Approvers": ["Approver@test.com"],
+                "SilentApprovers": ["approver@test.com", "silent@test.com"],
+            }
+        )
+        assert st.approvers == frozenset(["Approver@test.com", "silent@test.com"])
+        assert st.silent_approvers == frozenset(["silent@test.com"])
+
         st = config.parse_statement(
             {
                 "ResourceType": "Account",

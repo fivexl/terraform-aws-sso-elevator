@@ -2060,6 +2060,12 @@ def test_silent_approvers_stay_silent_when_the_requester_is_the_only_other_appro
     assert decision.silent_approvers == frozenset(["silent@example.com"])
 
 
+def test_an_approver_in_both_lists_of_one_statement_is_not_silent():
+    decision = _silent_decision(_silent_statement(["approver@example.com"], ["approver@example.com", "silent@example.com"]))
+
+    assert decision.silent_approvers == frozenset(["silent@example.com"])
+
+
 def test_only_silent_approvers_still_require_approval():
     decision = _silent_decision(_silent_statement([], ["silent@example.com"]))
 
