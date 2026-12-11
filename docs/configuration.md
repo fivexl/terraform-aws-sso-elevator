@@ -10,6 +10,7 @@ Each statement says what can be requested, who approves it, and optionally who m
 - **Resource**: an account ID or a list of them. `"*"` matches every account. An elevator in a delegated administrator account refuses requests for the management account, even when a statement names it ([Deployment](deployment.md#sso-delegation)).
 - **PermissionSet**: a permission-set name or a list of them. `"*"` matches every permission set.
 - **Approvers**: an email or a list of emails.
+- **SilentApprovers**: optional. An email or a list of emails. These people can approve like `Approvers`, but the Elevator does not mention them in Slack. See [Approver Mentions](#approver-mentions). An email in both fields counts as in `Approvers`: the Elevator mentions it.
 - **AllowSelfApproval**: `true` lets a requester who is in this statement's `Approvers` get access without anyone approving. `false` is an explicit deny (see below). Unset by default.
 - **ApprovalIsNotRequired**: `true` grants access without approval. `false` is an explicit deny. Unset by default.
 - **AllowedGroups**: optional. An SSO group ID or a list of them. See [Restricting Who Can Request Access](#restricting-who-can-request-access).
@@ -74,10 +75,10 @@ For a request, the Elevator collects every statement that matches it (the accoun
 
 1. **Explicit deny.** Two separate controls. If any of those statements sets `ApprovalIsNotRequired = false`, no statement's `ApprovalIsNotRequired = true` takes effect; self-approval still can. If any statement sets `AllowSelfApproval = false` and lists the requester in its `Approvers`, no statement's `AllowSelfApproval = true` takes effect for that requester; `ApprovalIsNotRequired = true` still can.
 2. **Automatic approval.** Otherwise access is granted at once if a statement sets `ApprovalIsNotRequired = true`, or sets `AllowSelfApproval = true` and lists the requester in its `Approvers`.
-3. **Approvers.** Otherwise the approvers are the union of `Approvers` across all those statements, minus the requester. A statement covering all accounts adds its approvers to every request, even where a narrower statement exists.
+3. **Approvers.** Otherwise the approvers are the union of `Approvers` and `SilentApprovers` across all those statements, minus the requester. A statement covering all accounts adds its approvers to every request, even where a narrower statement exists.
 4. **Nobody can approve.** If that set is empty, the request fails with "Nobody can approve this request." This is what happens when the requester is the only approver and self-approval is not allowed. If no statement matches, the request fails with "No statement in the configuration covers this request."
 
-The same explicit deny applies when someone clicks Approve. The click counts if the clicker is in the `Approvers` of any matching statement. For a click on their own request, that statement must also set `AllowSelfApproval = true`, and no matching statement may set `AllowSelfApproval = false` while listing them in its `Approvers`.
+The same explicit deny applies when someone clicks Approve. The click counts if the clicker is in the `Approvers` or `SilentApprovers` of any matching statement. For a click on their own request, that statement must also set `AllowSelfApproval = true`, and no matching statement may set `AllowSelfApproval = false` while listing them in its `Approvers`.
 
 The diagram below shows steps 1-4. It predates `AllowedGroups`/`AllowedUsers`: statements the requester may not use are dropped before its first step.
 
@@ -151,6 +152,31 @@ When a Slack email's domain differs from the one in IAM Identity Center, `second
 By default, Elevator looks up eligible approvers in Slack and mentions them in the request thread. For teams with large approver groups, set `mention_approvers = false` to leave requests in the approval channel without notifying every approver. Elevator still looks the approvers up: a request fails when none of them is in Slack, and the thread notes any that are missing.
 
 This applies to permission-set and group requests, including requests submitted through the CLI. Approvers can use the buttons in the channel as usual; Elevator still checks their authorization when they act. Approver reminders (`approver_renotification_initial_wait_time`) are not sent, since nobody was notified to begin with. Requester DMs and request expiry keep working as configured.
+
+The Elevator has two ways to stop mentions. Use the module setting when nobody needs a ping. Use the statement field when some approvers need a ping and others do not.
+
+| Setting | Applies to | Use it when |
+|---|---|---|
+| `mention_approvers = false` | Every request | Any approver can act, and nobody needs a ping. For example, any engineer can approve. |
+| `SilentApprovers` | One statement, per person | Some approvers need a ping. Others approve only when necessary. |
+
+With `mention_approvers = false`, the Elevator mentions nobody, whatever `SilentApprovers` contains. It works as if every approver were silent.
+
+To keep only some approvers quiet, list them in a statement's `SilentApprovers` and not in its `Approvers`. In this example, the Elevator mentions the lead on each request. The CTO can also approve, but gets no mention:
+
+```hcl
+{
+  "ResourceType" : "Account",
+  "Resource" : "*",
+  "PermissionSet" : "AdministratorAccess",
+  "Approvers" : ["lead@example.com"],
+  "SilentApprovers" : ["cto@example.com"],
+}
+```
+
+- Silent approvers count as `Approvers` for every other rule, including `AllowSelfApproval`.
+- The Elevator mentions an approver if any matching statement lists them in `Approvers`, even if a statement also lists them in `SilentApprovers`.
+- The Elevator never mentions silent approvers. When it has no other approver to mention, the request waits in the channel with no mentions and no approver reminders. This happens when all approvers are silent, when the only other approver is the requester, or when none of the others is in Slack. To make sure that the Elevator always notifies someone, list at least two people in `Approvers`.
 
 ## Direct Messages to Requesters
 

@@ -111,6 +111,7 @@ def statement_dict(
         },
         optional={
             "Approvers": st.one_of(st.emails(), st.lists(st.emails(), max_size=20)),  # type: ignore no
+            "SilentApprovers": st.one_of(st.emails(), st.lists(st.emails(), max_size=5)),
             "ApprovalIsNotRequired": st.booleans(),
             "AllowSelfApproval": st.booleans(),
         },
@@ -130,6 +131,7 @@ def group_statement_dict():
         },
         optional={
             "Approvers": st.one_of(st.emails(), st.lists(st.emails(), max_size=20)),
+            "SilentApprovers": st.one_of(st.emails(), st.lists(st.emails(), max_size=5)),
             "ApprovalIsNotRequired": st.booleans(),
             "AllowSelfApproval": st.booleans(),
         },  # type: ignore # noqa: PGH003
