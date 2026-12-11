@@ -94,6 +94,19 @@ class TestConfigParsing:
         assert st.allowed_groups == frozenset([GROUP_A])
         assert st.allowed_users == frozenset(["dev@test.com", "dev2@test.com"])
 
+    def test_parse_statement_adds_silent_approvers_to_approvers(self):
+        st = config.parse_statement(
+            {
+                "ResourceType": "Account",
+                "Resource": ["111111111111"],
+                "PermissionSet": "AdministratorAccess",
+                "Approvers": "approver@test.com",
+                "SilentApprovers": "silent@test.com",
+            }
+        )
+        assert st.approvers == frozenset(["approver@test.com", "silent@test.com"])
+        assert st.silent_approvers == frozenset(["silent@test.com"])
+
     def test_parse_statement_accepts_single_string_values(self):
         st = config.parse_statement(
             {
@@ -117,6 +130,11 @@ class TestConfigParsing:
         )
         assert st.allowed_groups == frozenset()
         assert st.allowed_users == frozenset()
+
+    def test_parse_group_statement_adds_silent_approvers_to_approvers(self):
+        st = config.parse_group_statement({"Resource": [GROUP_A], "Approvers": "approver@test.com", "SilentApprovers": ["silent@test.com"]})
+        assert st.approvers == frozenset(["approver@test.com", "silent@test.com"])
+        assert st.silent_approvers == frozenset(["silent@test.com"])
 
     def test_parse_group_statement_with_restrictions(self):
         st = config.parse_group_statement(

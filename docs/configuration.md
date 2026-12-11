@@ -10,6 +10,7 @@ Each statement says what can be requested, who approves it, and optionally who m
 - **Resource**: an account ID or a list of them. `"*"` matches every account. An elevator in a delegated administrator account refuses requests for the management account, even when a statement names it ([Deployment](deployment.md#sso-delegation)).
 - **PermissionSet**: a permission-set name or a list of them. `"*"` matches every permission set.
 - **Approvers**: an email or a list of emails.
+- **SilentApprovers**: optional. An email or a list of emails. These people can approve like `Approvers`, but the Elevator does not mention them in Slack. See [Approver Mentions](#approver-mentions). Do not list an email in both fields.
 - **AllowSelfApproval**: `true` lets a requester who is in this statement's `Approvers` get access without anyone approving. `false` is an explicit deny (see below). Unset by default.
 - **ApprovalIsNotRequired**: `true` grants access without approval. `false` is an explicit deny. Unset by default.
 - **AllowedGroups**: optional. An SSO group ID or a list of them. See [Restricting Who Can Request Access](#restricting-who-can-request-access).
@@ -151,6 +152,22 @@ When a Slack email's domain differs from the one in IAM Identity Center, `second
 By default, Elevator looks up eligible approvers in Slack and mentions them in the request thread. For teams with large approver groups, set `mention_approvers = false` to leave requests in the approval channel without notifying every approver. Elevator still looks the approvers up: a request fails when none of them is in Slack, and the thread notes any that are missing.
 
 This applies to permission-set and group requests, including requests submitted through the CLI. Approvers can use the buttons in the channel as usual; Elevator still checks their authorization when they act. Approver reminders (`approver_renotification_initial_wait_time`) are not sent, since nobody was notified to begin with. Requester DMs and request expiry keep working as configured.
+
+To keep only some approvers quiet, list them in a statement's `SilentApprovers` and not in its `Approvers`. In this example, the Elevator mentions the lead on each request. The CTO can also approve, but gets no mention:
+
+```hcl
+{
+  "ResourceType" : "Account",
+  "Resource" : "*",
+  "PermissionSet" : "AdministratorAccess",
+  "Approvers" : ["lead@example.com"],
+  "SilentApprovers" : ["cto@example.com"],
+}
+```
+
+- Silent approvers count as `Approvers` for every other rule, including `AllowSelfApproval`.
+- When several statements match a request, the Elevator mentions an approver if any matching statement lists them in `Approvers`.
+- When all approvers of a request are silent, the request waits in the channel with no mentions and no approver reminders.
 
 ## Direct Messages to Requesters
 

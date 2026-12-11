@@ -47,6 +47,8 @@ class BaseStatement(BaseModel):
     allow_self_approval: bool | None = None
     approval_is_not_required: bool | None = None
     approvers: FrozenSet[EmailStr] = Field(default_factory=frozenset)
+    #: Approvers who are not mentioned in Slack. Config parsing also adds them to approvers.
+    silent_approvers: FrozenSet[EmailStr] = Field(default_factory=frozenset)
     #: Optional requester restriction: SSO group IDs whose members may request this statement.
     #: Empty (together with allowed_users) = unrestricted.
     allowed_groups: FrozenSet[AWSSSOGroupID] = Field(default_factory=frozenset)
@@ -79,6 +81,8 @@ class GroupStatement(BaseModel):
     allow_self_approval: bool | None = None
     approval_is_not_required: bool | None = None
     approvers: FrozenSet[EmailStr] = Field(default_factory=frozenset)
+    #: Approvers who are not mentioned in Slack. Config parsing also adds them to approvers.
+    silent_approvers: FrozenSet[EmailStr] = Field(default_factory=frozenset)
     #: Optional requester restriction: SSO group IDs whose members may request this statement.
     #: Empty (together with allowed_users) = unrestricted.
     allowed_groups: FrozenSet[AWSSSOGroupID] = Field(default_factory=frozenset)

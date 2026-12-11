@@ -522,6 +522,8 @@ class IntakeOutcome(BaseModel):
     state: RequestState
     thread_reply: Optional[str] = None
     dm: Optional[str] = None
+    #: Whether the thread mentions approvers. Reminders follow only a mention.
+    mentioned: bool = False
 
 
 def intake_outcome(client: WebClient, decision: access_control.AccessRequestDecision, requester_slack_id: str) -> IntakeOutcome:  # noqa: PLR0911
@@ -541,14 +543,18 @@ def intake_outcome(client: WebClient, decision: access_control.AccessRequestDeci
                     f"Note: some approvers ({', '.join(approver_emails_not_found)}) could not be found in Slack. "
                     "Check the module configuration."
                 )
-            if not cfg.mention_approvers:
+            to_notify = [approver for approver in approvers if approver.email.lower() not in decision.silent_approvers]
+            if not cfg.mention_approvers or not to_notify:
                 return IntakeOutcome(state=RequestState.pending(), thread_reply=note, dm="Your request is waiting for approval.")
-            mentions = " ".join(f"<@{approver.id}>" for approver in approvers)
+            mentions = " ".join(f"<@{approver.id}>" for approver in to_notify)
             text = f"{mentions}: waiting for your approval"
             if note:
                 text += f"\n{note}"
             return IntakeOutcome(
-                state=RequestState.pending(), thread_reply=text, dm=f"Your request is waiting for approval from {mentions}."
+                state=RequestState.pending(),
+                thread_reply=text,
+                dm=f"Your request is waiting for approval from {mentions}.",
+                mentioned=True,
             )
         case reasons.NoApprovers:
             text = "Nobody can approve this request."

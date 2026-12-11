@@ -133,11 +133,13 @@ def parse_statement(_dict: dict) -> Statement:
             return frozenset(v)
         return frozenset([v]) if isinstance(v, str) else v
 
+    silent_approvers = to_set_if_list_or_str(_dict.get("SilentApprovers", set()))
     return Statement.model_validate(
         {
             "permission_set": to_set_if_list_or_str(_dict["PermissionSet"]),
             "resource": to_set_if_list_or_str(_dict["Resource"]),
-            "approvers": to_set_if_list_or_str(_dict.get("Approvers", set())),
+            "approvers": to_set_if_list_or_str(_dict.get("Approvers", set())) | silent_approvers,
+            "silent_approvers": silent_approvers,
             "resource_type": _dict.get("ResourceType"),
             "approval_is_not_required": _dict.get("ApprovalIsNotRequired"),
             "allow_self_approval": _dict.get("AllowSelfApproval"),
@@ -153,10 +155,12 @@ def parse_group_statement(_dict: dict) -> GroupStatement:
             return frozenset(v)
         return frozenset([v]) if isinstance(v, str) else v
 
+    silent_approvers = to_set_if_list_or_str(_dict.get("SilentApprovers", set()))
     return GroupStatement.model_validate(
         {
             "resource": to_set_if_list_or_str(_dict["Resource"]),
-            "approvers": to_set_if_list_or_str(_dict.get("Approvers", set())),
+            "approvers": to_set_if_list_or_str(_dict.get("Approvers", set())) | silent_approvers,
+            "silent_approvers": silent_approvers,
             "approval_is_not_required": _dict.get("ApprovalIsNotRequired"),
             "allow_self_approval": _dict.get("AllowSelfApproval"),
             "allowed_groups": to_set_if_list_or_str(_dict.get("AllowedGroups", set())),

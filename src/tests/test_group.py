@@ -137,6 +137,45 @@ def test_requires_approval_without_approver_mentions_still_fails_when_no_approve
     mocks.schedule.schedule_discard_buttons_event.assert_not_called()
 
 
+def test_requires_approval_does_not_mention_silent_approvers(group_module, slack_client):
+    decision = _decision(
+        access_control.DecisionReason.RequiresApproval, approvers=frozenset(["approver1@example.com", "approver2@example.com"])
+    ).model_copy(update={"silent_approvers": frozenset(["approver2@example.com"])})
+
+    mocks = _submit(group_module, slack_client, decision, approvers=([APPROVER_1, APPROVER_2], []))
+
+    mocks.find.assert_called_once_with(slack_client, decision.approvers)
+    assert thread_replies(slack_client) == ["<@U_APP1>: waiting for your approval"]
+    mocks.schedule.schedule_approver_notification_event.assert_called_once()
+
+
+def test_requires_approval_with_only_silent_approvers_waits_without_mentions(group_module, slack_client):
+    decision = _decision(access_control.DecisionReason.RequiresApproval, approvers=frozenset(["approver1@example.com"])).model_copy(
+        update={"silent_approvers": frozenset(["approver1@example.com"])}
+    )
+
+    mocks = _submit(group_module, slack_client, decision, approvers=([APPROVER_1], []))
+
+    posted = slack_client.chat_postMessage.call_args_list[0].kwargs
+    assert posted["text"].startswith(":closed_lock_with_key: *Pending · group TestGroup")
+    assert any(b["block_id"] == "buttons" for b in posted["blocks"])
+    assert thread_replies(slack_client) == []
+    mocks.schedule.schedule_discard_buttons_event.assert_called_once()
+    mocks.schedule.schedule_approver_notification_event.assert_not_called()
+
+
+def test_requires_approval_notes_missing_approvers_without_mentioning_silent_ones(group_module, slack_client):
+    decision = _decision(
+        access_control.DecisionReason.RequiresApproval, approvers=frozenset(["approver1@example.com", "gone@example.com"])
+    ).model_copy(update={"silent_approvers": frozenset(["approver1@example.com"])})
+
+    _submit(group_module, slack_client, decision, approvers=([APPROVER_1], ["gone@example.com"]))
+
+    reply = thread_replies(slack_client)[0]
+    assert reply.startswith("Note: some approvers (gone@example.com) could not be found in Slack.")
+    assert "<@" not in reply
+
+
 def test_requires_approval_some_approvers_missing(group_module, slack_client):
     decision = _decision(access_control.DecisionReason.RequiresApproval, approvers=frozenset(["approver1@example.com", "gone@example.com"]))
 

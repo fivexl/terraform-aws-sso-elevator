@@ -8,6 +8,7 @@ import botocore.exceptions
 import pytest
 
 import access_control
+import config
 import entities
 from access_control import (
     AccessRequestDecision,
@@ -2005,3 +2006,55 @@ def test_log_operation_serializes_schema_version_and_new_fields():
     assert body["version"] == 2
     assert body["decision_reason"] == "Expired"
     assert body["error_message"] == "granted but revoke scheduling failed: boom"
+
+
+def _silent_statement(approvers, silent=(), resource="111111111111"):
+    return config.parse_statement(
+        {
+            "ResourceType": "Account",
+            "Resource": resource,
+            "PermissionSet": "Admin",
+            "Approvers": list(approvers),
+            "SilentApprovers": list(silent),
+        }
+    )
+
+
+def _silent_decision(*statements, requester="requester@example.com"):
+    return make_decision_on_access_request(
+        statements=frozenset(statements), requester_email=requester, account_id="111111111111", permission_set_name="Admin"
+    )
+
+
+def test_silent_approvers_can_approve_but_are_not_notified():
+    decision = _silent_decision(_silent_statement(["approver@example.com"], ["SILENT@example.com"]))
+
+    assert decision.reason == DecisionReason.RequiresApproval
+    assert decision.approvers == frozenset(["approver@example.com", "SILENT@example.com"])
+    assert decision.silent_approvers == frozenset(["silent@example.com"])
+    click = make_decision_on_approve_request(
+        action=entities.ApproverAction.Approve,
+        statements=frozenset(decision.based_on_statements),
+        account_id="111111111111",
+        permission_set_name="Admin",
+        approver_email="silent@example.com",
+        requester_email="requester@example.com",
+    )
+    assert click.permit is True
+
+
+def test_an_approver_notified_by_any_matching_statement_is_not_silent():
+    decision = _silent_decision(
+        _silent_statement([], ["approver@example.com", "silent@example.com"], resource="*"),
+        _silent_statement(["APPROVER@example.com"]),
+    )
+
+    assert decision.silent_approvers == frozenset(["silent@example.com"])
+
+
+def test_only_silent_approvers_still_require_approval():
+    decision = _silent_decision(_silent_statement([], ["silent@example.com"]))
+
+    assert decision.reason == DecisionReason.RequiresApproval
+    assert decision.approvers == frozenset(["silent@example.com"])
+    assert decision.silent_approvers == frozenset(["silent@example.com"])
