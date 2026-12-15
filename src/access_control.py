@@ -56,7 +56,7 @@ class AccessRequestDecision(BaseModel):
     based_on_statements: FrozenSet[Statement] | FrozenSet[GroupStatement]
     approvers: FrozenSet[str] = frozenset()
     #: Lowercased approvers not to mention in Slack.
-    silent_approvers: FrozenSet[str] = frozenset()
+    approvers_without_mention: FrozenSet[str] = frozenset()
 
 
 def requester_email_variants(requester_email: str) -> FrozenSet[str]:
@@ -284,7 +284,7 @@ def make_decision_on_access_request(  # noqa: PLR0911, PLR0913
         decision_based_on_statements.add(statement)  # type: ignore # noqa: PGH003
         potential_approvers.update(approver for approver in statement.approvers if approver.lower() != requester_email_normalized)
         # Per statement, so an approver notified by any matching statement is still mentioned.
-        not_notified = {a.lower() for a in statement.silent_approvers} | {requester_email_normalized}
+        not_notified = {a.lower() for a in statement.approvers_without_mention} | {requester_email_normalized}
         notified_approvers.update(a.lower() for a in statement.approvers if a.lower() not in not_notified)
 
     if not decision_based_on_statements:
@@ -305,7 +305,7 @@ def make_decision_on_access_request(  # noqa: PLR0911, PLR0913
         grant=False,
         reason=DecisionReason.RequiresApproval,
         approvers=frozenset(potential_approvers),
-        silent_approvers=frozenset({a.lower() for a in potential_approvers} - notified_approvers),
+        approvers_without_mention=frozenset({a.lower() for a in potential_approvers} - notified_approvers),
         based_on_statements=frozenset(decision_based_on_statements),
     )
 
