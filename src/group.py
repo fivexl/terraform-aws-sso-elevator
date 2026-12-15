@@ -65,12 +65,13 @@ def handle_request_for_group_access_submittion(
     slack_helpers.post_intake_outcome(client, outcome, ts, requester.id, dm_requester)
     if outcome.state.is_pending:
         schedule.schedule_discard_buttons_event(schedule_client=schedule_client, time_stamp=ts, channel_id=cfg.slack_channel_id)  # type: ignore # noqa: PGH003
-        schedule.schedule_approver_notification_event(
-            schedule_client=schedule_client,  # type: ignore # noqa: PGH003
-            message_ts=ts,
-            channel_id=cfg.slack_channel_id,
-            time_to_wait=timedelta(minutes=cfg.approver_renotification_initial_wait_time),
-        )
+        if outcome.mentioned:
+            schedule.schedule_approver_notification_event(
+                schedule_client=schedule_client,  # type: ignore # noqa: PGH003
+                message_ts=ts,
+                channel_id=cfg.slack_channel_id,
+                time_to_wait=timedelta(minutes=cfg.approver_renotification_initial_wait_time),
+            )
     elif decision.reason == access_control.DecisionReason.RequiresApproval:
         # Posted Failed: no approver resolved in Slack, so the request ends here.
         s3.log_operation_best_effort(

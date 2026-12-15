@@ -902,7 +902,7 @@ def process_access_request(
     dm_requester = slack_helpers.should_dm(client, requester.id)
     slack_helpers.post_intake_outcome(client, outcome, ts, requester.id, dm_requester)
     if outcome.state.is_pending:
-        _schedule_pending_request_events(ts)
+        _schedule_pending_request_events(ts, remind_approvers=outcome.mentioned)
     elif decision.reason == access_control.DecisionReason.RequiresApproval:
         # Posted Failed: no approver resolved in Slack, so the request ends here.
         s3.log_operation_best_effort(
@@ -976,14 +976,15 @@ def _secondary_domain_used(email: str) -> bool:
     return used
 
 
-def _schedule_pending_request_events(ts: str) -> None:
+def _schedule_pending_request_events(ts: str, remind_approvers: bool) -> None:
     schedule.schedule_discard_buttons_event(schedule_client=schedule_client, time_stamp=ts, channel_id=cfg.slack_channel_id)
-    schedule.schedule_approver_notification_event(
-        schedule_client=schedule_client,
-        message_ts=ts,
-        channel_id=cfg.slack_channel_id,
-        time_to_wait=timedelta(minutes=cfg.approver_renotification_initial_wait_time),
-    )
+    if remind_approvers:
+        schedule.schedule_approver_notification_event(
+            schedule_client=schedule_client,
+            message_ts=ts,
+            channel_id=cfg.slack_channel_id,
+            time_to_wait=timedelta(minutes=cfg.approver_renotification_initial_wait_time),
+        )
 
 
 @handle_errors

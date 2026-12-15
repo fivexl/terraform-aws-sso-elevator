@@ -133,11 +133,17 @@ def parse_statement(_dict: dict) -> Statement:
             return frozenset(v)
         return frozenset([v]) if isinstance(v, str) else v
 
+    approvers = to_set_if_list_or_str(_dict.get("Approvers", set()))
+    # An email in both lists counts as in Approvers, so it is still mentioned.
+    approvers_normalized = {a.lower() for a in approvers}
+    without_mention = to_set_if_list_or_str(_dict.get("ApproversWithoutMention", set()))
+    approvers_without_mention = frozenset(a for a in without_mention if a.lower() not in approvers_normalized)
     return Statement.model_validate(
         {
             "permission_set": to_set_if_list_or_str(_dict["PermissionSet"]),
             "resource": to_set_if_list_or_str(_dict["Resource"]),
-            "approvers": to_set_if_list_or_str(_dict.get("Approvers", set())),
+            "approvers": approvers | approvers_without_mention,
+            "approvers_without_mention": approvers_without_mention,
             "resource_type": _dict.get("ResourceType"),
             "approval_is_not_required": _dict.get("ApprovalIsNotRequired"),
             "allow_self_approval": _dict.get("AllowSelfApproval"),
@@ -153,10 +159,16 @@ def parse_group_statement(_dict: dict) -> GroupStatement:
             return frozenset(v)
         return frozenset([v]) if isinstance(v, str) else v
 
+    approvers = to_set_if_list_or_str(_dict.get("Approvers", set()))
+    # An email in both lists counts as in Approvers, so it is still mentioned.
+    approvers_normalized = {a.lower() for a in approvers}
+    without_mention = to_set_if_list_or_str(_dict.get("ApproversWithoutMention", set()))
+    approvers_without_mention = frozenset(a for a in without_mention if a.lower() not in approvers_normalized)
     return GroupStatement.model_validate(
         {
             "resource": to_set_if_list_or_str(_dict["Resource"]),
-            "approvers": to_set_if_list_or_str(_dict.get("Approvers", set())),
+            "approvers": approvers | approvers_without_mention,
+            "approvers_without_mention": approvers_without_mention,
             "approval_is_not_required": _dict.get("ApprovalIsNotRequired"),
             "allow_self_approval": _dict.get("AllowSelfApproval"),
             "allowed_groups": to_set_if_list_or_str(_dict.get("AllowedGroups", set())),

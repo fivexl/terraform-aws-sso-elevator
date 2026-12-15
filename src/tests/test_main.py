@@ -11,7 +11,7 @@ import secrets
 import sys
 from datetime import UTC, datetime
 from types import SimpleNamespace
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import ANY, MagicMock, call, patch
 
 import botocore.exceptions
 import pytest
@@ -1641,6 +1641,41 @@ def test_process_access_request_can_wait_for_approval_without_approver_mentions(
     assert any(b["block_id"] == "buttons" for b in posted["blocks"])
     assert thread_replies(client) == []
     assert dms_to(client, "U_REQ")[0].startswith("Your request is waiting for approval.\n")
+
+
+def test_process_access_request_does_not_mention_or_remind_approvers_without_mention(main_module):
+    client = _slack_client()
+    approver = main_module.entities.slack.User(id="U_APP", email="approver@example.com", real_name="A")
+    unmentioned = main_module.entities.slack.User(id="U_UNMENTIONED", email="unmentioned@example.com", real_name="S")
+    decision = _decision(
+        main_module,
+        main_module.access_control.DecisionReason.RequiresApproval,
+        approvers=frozenset(["approver@example.com", "unmentioned@example.com"]),
+    ).model_copy(update={"approvers_without_mention": frozenset(["unmentioned@example.com"])})
+
+    with patch.object(main_module, "_schedule_pending_request_events") as mock_pending:
+        _process(main_module, client, decision, approvers=([approver, unmentioned], []))
+
+    assert thread_replies(client) == ["<@U_APP>, S: waiting for your approval"]
+    assert dms_to(client, "U_REQ")[0].startswith("Your request is waiting for approval from <@U_APP>, S.\n")
+    mock_pending.assert_called_once_with(ANY, remind_approvers=True)
+
+
+def test_process_access_request_waits_without_mentions_or_reminders_when_no_approver_is_to_be_mentioned(main_module):
+    client = _slack_client()
+    unmentioned = main_module.entities.slack.User(id="U_UNMENTIONED", email="unmentioned@example.com", real_name="S")
+    decision = _decision(
+        main_module, main_module.access_control.DecisionReason.RequiresApproval, approvers=frozenset(["unmentioned@example.com"])
+    ).model_copy(update={"approvers_without_mention": frozenset(["unmentioned@example.com"])})
+
+    with patch.object(main_module, "_schedule_pending_request_events") as mock_pending:
+        (_, succeeded, _), _, _ = _process(main_module, client, decision, approvers=([unmentioned], []))
+
+    assert succeeded is True
+    assert client.chat_postMessage.call_args_list[0].kwargs["text"].startswith(":closed_lock_with_key: *Pending")
+    assert thread_replies(client) == ["S: waiting for your approval"]
+    assert dms_to(client, "U_REQ")[0].startswith("Your request is waiting for approval from S.\n")
+    mock_pending.assert_called_once_with(ANY, remind_approvers=False)
 
 
 def test_process_access_request_reports_not_succeeded_when_requires_approval_finds_no_approvers_in_slack(main_module):

@@ -522,6 +522,8 @@ class IntakeOutcome(BaseModel):
     state: RequestState
     thread_reply: Optional[str] = None
     dm: Optional[str] = None
+    #: Whether the thread mentions approvers. Reminders follow only a mention.
+    mentioned: bool = False
 
 
 def intake_outcome(client: WebClient, decision: access_control.AccessRequestDecision, requester_slack_id: str) -> IntakeOutcome:  # noqa: PLR0911
@@ -541,14 +543,21 @@ def intake_outcome(client: WebClient, decision: access_control.AccessRequestDeci
                     f"Note: some approvers ({', '.join(approver_emails_not_found)}) could not be found in Slack. "
                     "Check the module configuration."
                 )
+            to_notify = [approver for approver in approvers if approver.email.lower() not in decision.approvers_without_mention]
             if not cfg.mention_approvers:
                 return IntakeOutcome(state=RequestState.pending(), thread_reply=note, dm="Your request is waiting for approval.")
-            mentions = " ".join(f"<@{approver.id}>" for approver in approvers)
-            text = f"{mentions}: waiting for your approval"
+            mentions = " ".join(f"<@{approver.id}>" for approver in to_notify)
+            # Names, not mentions: the requester sees who else can approve, and Slack does not notify them.
+            names_without_mention = sorted(escape_mrkdwn(approver.real_name) for approver in approvers if approver not in to_notify)
+            waiting_for = ", ".join(filter(None, [mentions, *names_without_mention]))
+            text = f"{waiting_for}: waiting for your approval"
             if note:
                 text += f"\n{note}"
             return IntakeOutcome(
-                state=RequestState.pending(), thread_reply=text, dm=f"Your request is waiting for approval from {mentions}."
+                state=RequestState.pending(),
+                thread_reply=text,
+                dm=f"Your request is waiting for approval from {waiting_for}.",
+                mentioned=bool(to_notify),
             )
         case reasons.NoApprovers:
             text = "Nobody can approve this request."

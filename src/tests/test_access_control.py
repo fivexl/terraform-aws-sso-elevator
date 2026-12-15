@@ -8,6 +8,7 @@ import botocore.exceptions
 import pytest
 
 import access_control
+import config
 import entities
 from access_control import (
     AccessRequestDecision,
@@ -2005,3 +2006,71 @@ def test_log_operation_serializes_schema_version_and_new_fields():
     assert body["version"] == 2
     assert body["decision_reason"] == "Expired"
     assert body["error_message"] == "granted but revoke scheduling failed: boom"
+
+
+def _unmentioned_statement(approvers, unmentioned=(), resource="111111111111"):
+    return config.parse_statement(
+        {
+            "ResourceType": "Account",
+            "Resource": resource,
+            "PermissionSet": "Admin",
+            "Approvers": list(approvers),
+            "ApproversWithoutMention": list(unmentioned),
+        }
+    )
+
+
+def _unmentioned_decision(*statements, requester="requester@example.com"):
+    return make_decision_on_access_request(
+        statements=frozenset(statements), requester_email=requester, account_id="111111111111", permission_set_name="Admin"
+    )
+
+
+def test_approvers_without_mention_can_approve_but_are_not_notified():
+    decision = _unmentioned_decision(_unmentioned_statement(["approver@example.com"], ["UNMENTIONED@example.com"]))
+
+    assert decision.reason == DecisionReason.RequiresApproval
+    assert decision.approvers == frozenset(["approver@example.com", "UNMENTIONED@example.com"])
+    assert decision.approvers_without_mention == frozenset(["unmentioned@example.com"])
+    click = make_decision_on_approve_request(
+        action=entities.ApproverAction.Approve,
+        statements=frozenset(decision.based_on_statements),
+        account_id="111111111111",
+        permission_set_name="Admin",
+        approver_email="unmentioned@example.com",
+        requester_email="requester@example.com",
+    )
+    assert click.permit is True
+
+
+def test_an_approver_notified_by_any_matching_statement_is_mentioned():
+    decision = _unmentioned_decision(
+        _unmentioned_statement([], ["approver@example.com", "unmentioned@example.com"], resource="*"),
+        _unmentioned_statement(["APPROVER@example.com"]),
+    )
+
+    assert decision.approvers_without_mention == frozenset(["unmentioned@example.com"])
+
+
+def test_approvers_without_mention_stay_unmentioned_when_the_requester_is_the_only_other_approver():
+    decision = _unmentioned_decision(
+        _unmentioned_statement(["approver@example.com"], ["unmentioned@example.com"]), requester="approver@example.com"
+    )
+
+    assert decision.reason == DecisionReason.RequiresApproval
+    assert decision.approvers == frozenset(["unmentioned@example.com"])
+    assert decision.approvers_without_mention == frozenset(["unmentioned@example.com"])
+
+
+def test_an_approver_in_both_lists_of_one_statement_is_mentioned():
+    decision = _unmentioned_decision(_unmentioned_statement(["approver@example.com"], ["approver@example.com", "unmentioned@example.com"]))
+
+    assert decision.approvers_without_mention == frozenset(["unmentioned@example.com"])
+
+
+def test_only_approvers_without_mention_still_require_approval():
+    decision = _unmentioned_decision(_unmentioned_statement([], ["unmentioned@example.com"]))
+
+    assert decision.reason == DecisionReason.RequiresApproval
+    assert decision.approvers == frozenset(["unmentioned@example.com"])
+    assert decision.approvers_without_mention == frozenset(["unmentioned@example.com"])
