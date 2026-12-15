@@ -1656,8 +1656,8 @@ def test_process_access_request_does_not_mention_or_remind_silent_approvers(main
     with patch.object(main_module, "_schedule_pending_request_events") as mock_pending:
         _process(main_module, client, decision, approvers=([approver, silent], []))
 
-    assert thread_replies(client) == ["<@U_APP>: waiting for your approval"]
-    assert dms_to(client, "U_REQ")[0].startswith("Your request is waiting for approval from <@U_APP>.\n")
+    assert thread_replies(client) == ["<@U_APP>, S: waiting for your approval"]
+    assert dms_to(client, "U_REQ")[0].startswith("Your request is waiting for approval from <@U_APP>, S.\n")
     mock_pending.assert_called_once_with(ANY, remind_approvers=True)
 
 
@@ -1673,7 +1673,8 @@ def test_process_access_request_waits_without_mentions_or_reminders_when_all_app
 
     assert succeeded is True
     assert client.chat_postMessage.call_args_list[0].kwargs["text"].startswith(":closed_lock_with_key: *Pending")
-    assert thread_replies(client) == []
+    assert thread_replies(client) == ["S: waiting for your approval"]
+    assert dms_to(client, "U_REQ")[0].startswith("Your request is waiting for approval from S.\n")
     mock_pending.assert_called_once_with(ANY, remind_approvers=False)
 
 

@@ -160,9 +160,9 @@ The Elevator has two ways to stop mentions. Use the module setting when nobody n
 | `mention_approvers = false` | Every request | Any approver can act, and nobody needs a ping. For example, any engineer can approve. |
 | `SilentApprovers` | One statement, per person | Some approvers need a ping. Others approve only when necessary. |
 
-With `mention_approvers = false`, the Elevator mentions nobody, whatever `SilentApprovers` contains. It works as if every approver were silent.
+With `mention_approvers = false`, the Elevator mentions nobody and does not list silent approvers, whatever `SilentApprovers` contains.
 
-To keep only some approvers quiet, list them in a statement's `SilentApprovers` and not in its `Approvers`. In this example, the Elevator mentions the lead on each request. The CTO can also approve, but gets no mention:
+To keep only some approvers quiet, list them in a statement's `SilentApprovers` and not in its `Approvers`. In this example, the Elevator mentions the lead on each request. The CTO can also approve, but gets no mention. The thread shows the name of the CTO:
 
 ```hcl
 {
@@ -176,6 +176,7 @@ To keep only some approvers quiet, list them in a statement's `SilentApprovers` 
 
 - Silent approvers count as `Approvers` for every other rule, including `AllowSelfApproval`.
 - The Elevator mentions an approver if any matching statement lists them in `Approvers`, even if a statement also lists them in `SilentApprovers`.
+- The request thread and the direct message to the requester list the names of the silent approvers. The requester can then see who else can approve. A name is plain text, so Slack does not notify that person.
 - The Elevator never mentions silent approvers. When it has no other approver to mention, the request waits in the channel with no mentions and no approver reminders. This happens when all approvers are silent, when the only other approver is the requester, or when none of the others is in Slack. To make sure that the Elevator always notifies someone, list at least two people in `Approvers`.
 
 ## Direct Messages to Requesters

@@ -544,17 +544,20 @@ def intake_outcome(client: WebClient, decision: access_control.AccessRequestDeci
                     "Check the module configuration."
                 )
             to_notify = [approver for approver in approvers if approver.email.lower() not in decision.silent_approvers]
-            if not cfg.mention_approvers or not to_notify:
+            if not cfg.mention_approvers:
                 return IntakeOutcome(state=RequestState.pending(), thread_reply=note, dm="Your request is waiting for approval.")
             mentions = " ".join(f"<@{approver.id}>" for approver in to_notify)
-            text = f"{mentions}: waiting for your approval"
+            # Names, not mentions: the requester sees who else can approve, and Slack does not notify them.
+            silent_names = sorted(escape_mrkdwn(approver.real_name) for approver in approvers if approver not in to_notify)
+            waiting_for = ", ".join(filter(None, [mentions, *silent_names]))
+            text = f"{waiting_for}: waiting for your approval"
             if note:
                 text += f"\n{note}"
             return IntakeOutcome(
                 state=RequestState.pending(),
                 thread_reply=text,
-                dm=f"Your request is waiting for approval from {mentions}.",
-                mentioned=True,
+                dm=f"Your request is waiting for approval from {waiting_for}.",
+                mentioned=bool(to_notify),
             )
         case reasons.NoApprovers:
             text = "Nobody can approve this request."
