@@ -299,7 +299,11 @@ class Config(BaseSettings):
         else:
             group_statements = set()
 
-        if not group_statements and not statements:
+        # get_config() builds the SnapStart snapshot's Config with explicit empty lists on purpose; that is not a misconfiguration.
+        is_snapshot_placeholder = (
+            is_snap_start_init() and not config_s3_key and values.get("statements") == [] and values.get("group_statements") == []
+        )
+        if not group_statements and not statements and not is_snapshot_placeholder:
             logger.warning("No statements and group statements found")
         groups = get_groups_from_statements(group_statements)
         permission_sets = set()

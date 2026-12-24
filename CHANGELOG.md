@@ -2,6 +2,12 @@
 
 Notable changes to the Terraform module, the `elevator` CLI and the Lambda images, which share one version. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Fixed
+
+- The requester Lambda no longer logs the `No statements and group statements found` warning for its deliberately empty SnapStart snapshot config (#251). The warning still fires for a real config without statements.
+
 ## [5.1.0] - 2026-12-09
 
 ### Added

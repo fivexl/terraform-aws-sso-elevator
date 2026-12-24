@@ -282,6 +282,28 @@ def test_config_s3_read_fails_fast_only_under_snap_start(mock_s3_client, monkeyp
     assert client_kwargs == [("s3", {"config": boto_config})]
 
 
+@pytest.mark.parametrize(
+    ("initialization_type", "placeholder", "warns"),
+    [
+        ("snap-start", True, False),  # the snapshot's deliberately empty Config
+        ("snap-start", False, True),  # a restored Config that really has no statements
+        ("on-demand", True, True),
+    ],
+)
+def test_no_statements_warning_skips_only_the_snapshot_placeholder(monkeypatch, caplog, initialization_type, placeholder, warns):
+    monkeypatch.setenv("AWS_LAMBDA_INITIALIZATION_TYPE", initialization_type)
+    config_dict = valid_config_dict(secondary_fallback_email_domains_as_json=False, permission_duration_list_override_as_json=False)
+    if placeholder:
+        config_dict.update({"config_s3_key": "", "statements": [], "group_statements": []})
+    else:
+        config_dict.update({"statements": "[]", "group_statements": "[]"})
+
+    with caplog.at_level("WARNING"):
+        config.Config(**config_dict)
+
+    assert ("No statements and group statements found" in caplog.text) is warns
+
+
 def test_config_statement_parsing_with_s3(mock_s3_client, monkeypatch):
     """Verify statement parsing still works correctly with S3-loaded data."""
     import boto3
