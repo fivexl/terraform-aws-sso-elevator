@@ -107,7 +107,7 @@ Each action is written to the audit bucket with one of these operation types:
 
 The syncer posts to `slack_channel_id` one message per user added, per manual assignment detected and per manual assignment removed. At the end of a run that changed something or hit an error, it also posts a summary and any errors. Runs with no changes post nothing.
 
-An error on one user or group does not stop the run; it is counted and reported in the summary. When the syncer cannot read a user's attributes (a failed `DescribeUser` call), it skips that user for the run: no add, no removal, no warning. The summary and the error notification count the failure. A failed read of a group's members is the exception. The syncer logs it and treats the group as empty for that run: it tries to add every matching user, removes no one, and does not count the failure in the summary.
+An error on one user or group does not stop the run; it is counted and reported in the summary. When the syncer cannot read a user's attributes (a failed `DescribeUser` call) or a group's members (a failed `ListGroupMemberships` call), it skips that user or group for the run: no add, no removal, no warning. The summary and the error notification count the failure.
 
 A run that fails with a function error is not retried (`maximum_retry_attempts = 0`); the next scheduled run picks up the work. Lambda still redelivers the event after throttling or a Lambda system error.
 

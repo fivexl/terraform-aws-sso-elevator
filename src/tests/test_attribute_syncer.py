@@ -719,3 +719,69 @@ def test_sync_audit_write_failure_logs_full_entry_and_sync_continues():
     for call in put_object.call_args_list:
         assert call.kwargs["Bucket"] == "bucket"
         assert call.kwargs["Key"].startswith("audit/")
+
+
+def test_group_whose_members_cannot_be_listed_is_skipped_and_error_reported():
+    """A failed ListGroupMemberships call must skip that group for the run and record the error."""
+    from attribute_syncer import SyncContext, perform_sync
+    from sync_config import SyncConfiguration
+
+    def _paginate_memberships(GroupId: str, **_: object) -> list[dict]:  # noqa: N803
+        if GroupId == "g-broken":
+            raise RuntimeError("throttled")
+        return [{"GroupMemberships": []}]
+
+    client = MagicMock()
+    client.get_paginator.side_effect = lambda name: (
+        MagicMock(paginate=MagicMock(side_effect=_paginate_memberships))
+        if name == "list_group_memberships"
+        else MagicMock(
+            paginate=MagicMock(
+                return_value={
+                    "list_groups": [
+                        {
+                            "Groups": [
+                                {"GroupId": "g-eng", "DisplayName": "Engineering"},
+                                {"GroupId": "g-broken", "DisplayName": "Broken"},
+                            ]
+                        }
+                    ],
+                    "list_users": [{"Users": [{"UserId": "u-ok", "UserName": "ok"}]}],
+                }[name]
+            )
+        )
+    )
+    client.describe_user.side_effect = lambda UserId, **_: _described_user(UserId, "Engineering")  # noqa: N803
+
+    config = SyncConfiguration(
+        enabled=True,
+        managed_group_names=("Engineering", "Broken"),
+        managed_group_ids={},
+        mapping_rules=(
+            {"group_name": "Engineering", "attributes": {"department": "Engineering"}},
+            {"group_name": "Broken", "attributes": {"department": "Engineering"}},
+        ),
+        manual_assignment_policy="remove",
+        schedule_expression="rate(1 hour)",
+    )
+    ctx = SyncContext(
+        identity_store_client=client,
+        identity_store_id="d-123",
+        s3_client=MagicMock(),
+        slack_client=MagicMock(),
+        config=config,
+        slack_channel_id="C123",
+        audit_bucket_name="bucket",
+        audit_bucket_prefix="audit",
+    )
+
+    with patch("attribute_syncer.s3_module.log_operation"), patch("attribute_syncer.send_notification_for_action"):
+        result = perform_sync(ctx)
+
+    added_groups = [c.kwargs["GroupId"] for c in client.create_group_membership.call_args_list]
+    assert added_groups == ["g-eng"]
+    client.delete_group_membership.assert_not_called()
+    assert result.groups_processed == 1
+    assert result.errors == ["Failed to read members of group 'Broken', skipped this run: throttled"]
+    assert result.to_summary().errors == result.errors
+    assert result.success is False
