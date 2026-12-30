@@ -563,7 +563,7 @@ def get_managed_groups(
     identity_store_id: str,
     all_groups: dict[str, str],
     managed_group_names: list[str],
-) -> dict[str, GroupMembershipState]:
+) -> tuple[dict[str, GroupMembershipState], list[str]]:
     """Get managed groups with their current membership state.
 
     Args:
@@ -573,9 +573,11 @@ def get_managed_groups(
         managed_group_names: List of group names to manage.
 
     Returns:
-        Dictionary mapping group IDs to GroupMembershipState.
+        Dictionary mapping group IDs to GroupMembershipState, and one error
+        message per group whose members could not be read.
     """
     current_state: dict[str, GroupMembershipState] = {}
+    errors: list[str] = []
 
     for group_name in managed_group_names:
         group_id = all_groups.get(group_name)
@@ -589,18 +591,13 @@ def get_managed_groups(
                     current_members=frozenset(members),
                 )
             except Exception as e:
-                logger.exception(f"Failed to fetch members for group '{group_name}': {e}")
-                # Continue with empty membership - will be handled by error resilience
-                current_state[group_id] = GroupMembershipState(
-                    group_id=group_id,
-                    group_name=group_name,
-                    current_members=frozenset(),
-                )
+                logger.exception(f"Failed to fetch members for group '{group_name}', skipping it this run: {e}")
+                errors.append(f"Failed to read members of group '{group_name}', skipped this run: {e}")
         else:
             logger.warning(f"Managed group '{group_name}' not found in Identity Store")
 
     logger.info(f"Retrieved {len(current_state)} of {len(managed_group_names)} managed groups")
-    return current_state
+    return current_state, errors
 
 
 def _fetch_group_members(
