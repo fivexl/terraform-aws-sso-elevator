@@ -1,6 +1,6 @@
 module "access_requester_slack_handler" {
   source  = "terraform-aws-modules/lambda/aws"
-  version = "8.13.0"
+  version = "8.13.4"
 
   function_name = var.requester_lambda_name
   description   = "Receive requests from slack and grants temporary access"
@@ -113,7 +113,7 @@ module "access_requester_slack_handler" {
 # alias moves to it -- the hook SnapStart and provisioned concurrency need.
 module "access_requester_alias" {
   source  = "terraform-aws-modules/lambda/aws//modules/alias"
-  version = "8.13.0"
+  version = "8.13.4"
 
   name             = local.requester_alias_name
   function_name    = module.access_requester_slack_handler.lambda_function_name

@@ -1,6 +1,6 @@
 module "access_revoker" {
   source  = "terraform-aws-modules/lambda/aws"
-  version = "8.13.0"
+  version = "8.13.4"
 
   function_name = var.revoker_lambda_name
   description   = "Revokes temporary permissions"
